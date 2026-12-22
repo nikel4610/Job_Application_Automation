@@ -1,9 +1,9 @@
 """Compare document identities, preserving failed and undecided cases."""
-from collections import Counter
 import json
+from collections import Counter
 
+from experiments.resume_order import CASES, OLD, ROOT, api_case, base, prepare
 from src.score_baseline import parse
-from tests.step4 import base, prepare, ROOT, OLD, CASES, api_case
 
 
 def compare(first, second):

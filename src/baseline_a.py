@@ -1,11 +1,11 @@
 """Single-call local benchmark. This module neither imports nor runs review rules."""
 import argparse
-from datetime import datetime
 import hashlib
 import http.client
 import json
-from pathlib import Path
 import time
+from datetime import datetime
+from pathlib import Path
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 MODELS = ("lfm3:1.7b", "qwen3.5:4b", "qwen3.5:9b", "exaone3.5:7.8b", "gemma4:12b", "test-9b:latest")
@@ -160,4 +160,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--models", nargs="+", choices=MODELS, default=MODELS)
     args = parser.parse_args()
-    run(DATA / "baseline_a", args.models)
+    run(DATA / "experiments/single_pass", args.models)

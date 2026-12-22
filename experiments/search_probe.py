@@ -1,16 +1,18 @@
-"""Search public job links only. Run python -m tests.search_probe ddgs_run yahoo,mojeek
-or python -m tests.search_probe sx sx_run yahoo using isolated data/step7 packages.
+"""Search public job links only. Run python -m experiments.search_probe ddgs_run yahoo,mojeek
+or python -m experiments.search_probe sx sx_run yahoo using isolated data/experiments/job_search packages.
 Use a fresh run name to preserve previous observations.
+Replay saved Yahoo diagnostics with python -m experiments.search_probe replay FILE.jsonl
 """
 import json
 import re
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import parse_qs, urlsplit
 
-ROOT = Path(__file__).resolve().parents[1] / 'data' / 'step7'
+ROOT = Path(__file__).resolve().parents[1] / 'data' / 'experiments' / 'job_search'
 DOMAINS = ('saramin.co.kr', 'jobkorea.co.kr', 'wanted.co.kr')
 
 
@@ -34,6 +36,25 @@ def posting_id(url, domain):
     pattern = r'/Recruit/GI_Read/([0-9]+)' if domain == 'jobkorea.co.kr' else r'/wd/([0-9]+)'
     match = re.fullmatch(pattern + '/?', u.path, re.I)
     return match[1] if match else None
+
+
+def classify_response(row):
+    """Classify a saved Yahoo response. A DDGS exception alone cannot prove absence."""
+    domain = row.get('platform')
+    if row.get('http') != 200 or domain not in DOMAINS:
+        return 'unknown'
+    if any(posting_id(r.get('url', ''), domain) for r in row.get('results', [])):
+        return 'found'
+    visible = row.get('visible', {})
+    if any(posting_id(r.get('url', ''), domain) == key for key, r in visible.items()):
+        if row.get('matched') == 0 and row.get('error') == 'No results found.':
+            return 'missed'
+        return 'unknown'
+    if (row.get('empty') is True and row.get('matched') == 0
+            and row.get('visible') == {} and not row.get('results')
+            and row.get('error') in (None, 'No results found.')):
+        return 'empty'
+    return 'unknown'
 
 
 def measure(name, search):
@@ -82,7 +103,10 @@ def searx_search(names):
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == 'sx':
+    if sys.argv[1] == 'replay':
+        with Path(sys.argv[2]).open(encoding='utf-8-sig') as source:
+            print(dict(Counter(classify_response(json.loads(line)) for line in source)))
+    elif sys.argv[1] == 'sx':
         measure(sys.argv[2], searx_search(sys.argv[3].split(',')))
     else:
         sys.path.insert(0, str(ROOT / 'packages'))

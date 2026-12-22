@@ -1,9 +1,9 @@
-"""Run with python -m tests.step4 from the repository root."""
+"""Run with python -m experiments.resume_order from the repository root."""
+from experiments.profile_controls import CASES, TASK
 from src import baseline_a as base
-from tests.profile_controls import CASES, TASK
 
-ROOT = base.DATA / "step4"
-OLD = base.DATA / "baseline_a"
+ROOT = base.DATA / "experiments/resume_order"
+OLD = base.DATA / "experiments/single_pass"
 
 
 def api_case():

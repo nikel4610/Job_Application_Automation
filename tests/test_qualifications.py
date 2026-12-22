@@ -1,6 +1,7 @@
 import unittest
+
 from src import analyze_posting as app
-from src import review_policy as policy
+from src.analysis import review_policy as policy
 
 
 def degree(lines, *records):
@@ -9,6 +10,13 @@ def degree(lines, *records):
 
 
 class Evidence(unittest.TestCase):
+    def test_aws_certification_requires_matching_credential(self):
+        part = "AWS Certified (Solutions Architect, DevOps Engineer 등) 자격증 보유자"
+        for text in ("정보처리기사 SQLD OPIc", "AWS 인프라 운영", "AWS Certified 교육 수강",
+                     "AWS Certified Solutions Architect 준비 중"):
+            self.assertEqual(app.assess(dict(part=part), text, "충족"), app.UNKNOWN)
+        self.assertEqual(app.assess(dict(part=part), "AWS Certified Solutions Architect 취득", "충족"), "충족")
+
     def check(self, part, rows, expected, group="preferred"):
         entries = [dict(text=t, spans=[dict(start=0, end=len(t), experience=k)] if k else [])
                    for k, t in rows]

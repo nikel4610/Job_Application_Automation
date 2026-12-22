@@ -1,9 +1,10 @@
-"""Score only the frozen validation set. python -m tests.score_stages"""
+"""Score only the frozen validation set. python -m experiments.score_stages"""
+import json
 from collections import Counter, defaultdict
 from statistics import mean
-import json
+
+from experiments.stage_comparison import ROOT, app, base, shared_inputs
 from src import score_baseline as score
-from tests.stage_comparison import ROOT, base, app, shared_inputs
 
 
 def source_numbers(profiles):
@@ -45,7 +46,7 @@ def evaluate():
     jobs, _ = shared_inputs()
     profiles = base.read(base.DATA / "profiles/resumes.json")
     sources = source_numbers(profiles)
-    rubric = base.read(base.DATA / "baseline_a_rubric.json")
+    rubric = base.read(base.DATA / "experiments/single_pass_rubric.json")
     saved = base.read(ROOT / "manifest.json")
     if saved["inputs"] != base.digest(jobs) or saved["profiles"] != base.digest(profiles):
         raise ValueError("Inputs changed")

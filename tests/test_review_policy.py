@@ -1,7 +1,7 @@
 import hashlib
 import unittest
 
-from src import review_policy as policy
+from src.analysis import review_policy as policy
 
 
 def entry(text, project):
@@ -14,6 +14,44 @@ def condition(part, group="required", ids=(1, 2)):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_after_screening_assignment_is_visible_even_if_not_extracted(self):
+        for lines, predicted in [
+            (["서류 통과 후 사전과제 제공, 면접 전 제출"], []),
+            (["서류전형 통과 후 사전과제 배포", "화상 면접 전 제출"], [1, 2]),
+        ]:
+            q = policy.summarize({}, [], dict(explicit=[], needs_review=predicted), [], lines)
+            self.assertFalse(q[policy.REQUIRED])
+            self.assertEqual([row["quote"] for row in q[policy.INFO]], lines)
+
+    def test_specific_work_needs_evidence_from_one_project(self):
+        for part, unrelated, direct in [
+            ("오픈소스 모델을 수정·학습시켜 본 경험", ["오픈소스 모델 실행", "분류 모델 수정 및 학습"],
+             "오픈소스 모델을 수정하고 추가 학습"),
+            ("STT 모델 파인튜닝", ["음성 인식 결과 대조", "의료 영상 모델 학습"], "STT 모델 파인튜닝"),
+            ("Splunk 구축·운영", ["수집 시스템 구축 및 운영", "기술지원"], "Splunk 구축 및 운영"),
+            ("상용 또는 오픈소스 WAS 운영", ["수집 오류 대응", "데이터 적재"], "WAS 운영"),
+        ]:
+            with self.subTest(part=part):
+                task = condition(part)
+                policy.check_context(task, [entry(v, str(i)) for i, v in enumerate(unrelated)])
+                self.assertNotEqual(task["final"], "충족")
+                task = condition(part, ids=(1,))
+                policy.check_context(task, [entry(direct, "project")])
+                self.assertEqual(task["final"], "충족")
+
+    def test_separate_entry_and_experienced_requirements(self):
+        rows = [{"text": "총 경력 1년 9개월", "sources": [{"section": "total_experience"}]}]
+        senior = ["[경력]", "- 기술지원 관련 10년 이상~15년 이하 경력자"]
+        junior = ["[신입]", "- 초대졸 이상"]
+        for tracks in (junior + senior, senior + junior):
+            checks = policy.seniority(["자격요건", *tracks, "우대사항"], rows)
+            self.assertTrue(checks[0]["exception"])
+            self.assertEqual(checks[0]["minimum_months"], 120)
+        for other in (["신입 교육 제공"], junior + ["자격요건"]):
+            self.assertFalse(policy.seniority(other + senior, rows)[0]["exception"])
+        self.assertFalse(policy.seniority(junior + senior + ["[공통]", "경력 5년 이상"], rows)[-1]["exception"])
+        self.assertFalse(policy.seniority(junior + senior + ["[공통]", "경력 10년 이상"], rows)[0]["exception"])
+
     def test_two_projects_cannot_prove_one_workflow(self):
         task = condition("API로 시스템을 연결하고 오류 분석")
         entries = [entry("배송 API 호출", "shop"), entry("장애 추적", "portal")]

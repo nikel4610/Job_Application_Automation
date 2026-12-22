@@ -1,7 +1,7 @@
-"""Opt-in local model controls. Run from the repository with python -m tests.profile_controls."""
+"""Opt-in local model controls. Run from the repository with python -m experiments.profile_controls."""
 import json
-from src import analyze_posting as app
 
+from src import analyze_posting as app
 
 TASK = {"text": "가상회사\n모델 개발자\n자격요건\n• TensorFlow 또는 PyTorch 기반 딥러닝 모델 개발 실무 경험\n상시채용"}
 CASES = {
@@ -17,7 +17,7 @@ def run_controls():
     failures = []
     for label, (section, text, expected) in CASES.items():
         profiles = {role: {section: [{"text": text, "pages": [1]}]} for role in app.ROLES}
-        path = app.analyze(TASK, profiles, app.DATA / "controls" / label)
+        path = app.analyze(TASK, profiles, app.DATA / "experiments/profile_controls" / label)
         report = json.loads(path.read_text(encoding="utf8"))
         rows = [t for t in report["evidence"]["conditions"].values()
                 if t["group"] == "required" and t["line"] == 4]

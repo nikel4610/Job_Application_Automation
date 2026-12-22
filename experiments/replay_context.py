@@ -1,10 +1,11 @@
-"""Replay STEP 5 without model calls. Run with python -m tests.replay_context."""
+"""Replay stage comparisons without model calls. Run with python -m experiments.replay_context."""
 import json
-from unittest.mock import patch
-from tests.stage_comparison import ROOT, base, app, shared_inputs, run_case
-from tests.score_stages import stage_row, source_numbers
 from collections import Counter
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from experiments.score_stages import source_numbers, stage_row
+from experiments.stage_comparison import ROOT, app, base, run_case, shared_inputs
 
 
 def replay(old, assisted, profiles, mapping, folder):
@@ -37,7 +38,7 @@ def evaluate(folder):
     for name, value in [("inputs", jobs), ("profiles", profiles), ("mapping", mapping)]:
         if base.digest(value) != manifest[name]:
             raise ValueError(name)
-    rubric = base.read(base.DATA / "baseline_a_rubric.json")
+    rubric = base.read(base.DATA / "experiments/single_pass_rubric.json")
     sources = source_numbers(profiles)
     prior = base.read(ROOT / "scores.json")
     results = {}

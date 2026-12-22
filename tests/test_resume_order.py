@@ -1,5 +1,6 @@
 import unittest
-from tests.score_step4 import compare, condition
+
+from experiments.score_resume_order import compare, condition
 
 
 class OrderTests(unittest.TestCase):

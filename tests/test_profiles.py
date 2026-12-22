@@ -1,4 +1,5 @@
 import unittest
+
 from src.extract_profiles import extract
 
 

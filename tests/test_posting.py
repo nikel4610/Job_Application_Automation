@@ -1,7 +1,8 @@
+import hashlib
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from src import analyze_posting as app
@@ -35,6 +36,44 @@ class PostingTests(unittest.TestCase):
                 self.assertNotIn("reference", payload)
             self.assertEqual(list(model.call_args_list[0].args[1]), ["posting"])
             return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_cli_profile_selection_and_saved_versions(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "DATA", Path(folder)):
+            def write(name, obj):
+                path = app.DATA / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(obj), encoding="utf8")
+
+            write("postings/1.json", self.job)
+            write("profiles/resumes.json", self.profiles)
+            (app.DATA / "resumes").mkdir()
+            pdf = {}
+            for role in app.ROLES:
+                raw = role.encode()
+                (app.DATA / "resumes" / f"{role}.pdf").write_bytes(raw)
+                pdf[role] = {"sha256": hashlib.sha256(raw).hexdigest()}
+            write("selection.json", pdf)
+            self.profiles["automation"]["education"] = [{"pages": [2], "text": "학사 졸업"}]
+            mapping = {hashlib.sha256(e["text"].encode()).hexdigest(): []
+                       for e in app.catalog(self.profiles)[0]}
+            write("profile-v2/profile.json", {"pdf": pdf, "profiles": self.profiles, "experience_map": mapping})
+            hashes = {}
+            for args, kind in [([], "extended"), (["--profile-v2"], "extended"),
+                               (["--profile", "basic"], "basic")]:
+                with self.subTest(args=args), patch.object(
+                        app, "generate", side_effect=[(v, {}) for v in (self.posting, self.match, self.review)]) as model:
+                    path = app.main(["1", *args])
+                    info = json.loads(path.read_text(encoding="utf8"))["profile"]
+                    self.assertEqual(info["kind"], kind)
+                    self.assertEqual(info["resume_sha256"], {k: v["sha256"] for k, v in pdf.items()})
+                    evidence = model.call_args_list[1].args[1]["evidence"]
+                    self.assertEqual("학사 졸업" in evidence.values(), kind == "extended")
+                    self.assertEqual(hashes.setdefault(kind, info["input_sha256"]), info["input_sha256"])
+            self.assertNotEqual(hashes["basic"], hashes["extended"])
+            (app.DATA / "resumes/automation.pdf").write_bytes(b"changed")
+            for kind in hashes:
+                with self.assertRaisesRegex(ValueError, "automation.pdf"):
+                    app.load_profile(kind)
 
     def test_saved_evidence_and_independent_prediction(self):
         report = self.run_case()

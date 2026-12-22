@@ -1,12 +1,12 @@
 """Score saved one-pass outputs without rewriting predictions or re-running models."""
-from collections import Counter
 import json
+from collections import Counter
 from statistics import mean, median
 
 if __package__:
-    from .baseline_a import DATA, MODELS, FORMAT, SYSTEM, OPTIONS, prepare, read, digest
+    from .baseline_a import DATA, FORMAT, MODELS, OPTIONS, SYSTEM, digest, prepare, read
 else:
-    from baseline_a import DATA, MODELS, FORMAT, SYSTEM, OPTIONS, prepare, read, digest
+    from baseline_a import DATA, FORMAT, MODELS, OPTIONS, SYSTEM, digest, prepare, read
 
 GROUPS = ("required", "preferred", "documents")
 
@@ -127,7 +127,7 @@ def summarize(rows):
 def evaluate(root):
     manifest = read(root / "manifest.json")
     prompts = prepare()
-    rubric = read(DATA / "baseline_a_rubric.json")
+    rubric = read(DATA / "experiments/single_pass_rubric.json")
     if (manifest["format"] != FORMAT or manifest["system"] != SYSTEM or manifest["options"] != OPTIONS
             or set(prompts) != set(rubric["items"])):
         raise ValueError("Unexpected evaluation settings")
@@ -152,7 +152,7 @@ def evaluate(root):
 
 
 if __name__ == "__main__":
-    root = DATA / "baseline_a"
+    root = DATA / "experiments/single_pass"
     report = evaluate(root)
     (root / "scores.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     for model, data in report.items():

@@ -1,7 +1,8 @@
 import unittest
 from unittest.mock import patch
-from tests import stage_comparison as exp
-from tests.score_stages import source_numbers, probe
+
+from experiments import stage_comparison as exp
+from experiments.score_stages import probe, source_numbers
 
 
 class StageTests(unittest.TestCase):

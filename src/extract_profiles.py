@@ -2,8 +2,8 @@
 import hashlib
 import io
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 import pypdf
 
