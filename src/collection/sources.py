@@ -85,11 +85,10 @@ def saramin_html(path):
     body = soup.select_one(".jv_detail .user_content")
     summary = soup.select_one(".jv_summary")
     apply = soup.select_one(".jv_howto")
-    if not all((body, summary, apply, soup.title)):
+    if not body or not apply:
         raise ValueError("incomplete_page")
     match = re.search(r"\bjobsViewDetail_([1-9][0-9]*)\b", " ".join(body.get("class", [])))
-    title = re.match(r"\[(.+?)\]\s*(.+?)\s*-\s*사람인$", soup.title.get_text(strip=True))
-    if not match or not title:
+    if not match:
         raise ValueError("missing_identity")
     number = match[1]
     if path.stem.isdigit() and number != path.stem:
@@ -97,6 +96,11 @@ def saramin_html(path):
     how = " ".join(apply.stripped_strings)
     if re.search(r"마감된 공고|접수 마감된|접수 종료", how):
         raise ClosedPosting(number)
+    if not summary or not soup.title:
+        raise ValueError("incomplete_page")
+    title = re.match(r"\[(.+?)\]\s*(.+?)\s*-\s*사람인$", soup.title.get_text(strip=True))
+    if not title:
+        raise ValueError("missing_identity")
     role = re.sub(r"\((?:D-\d+|채용시 마감|오늘 마감|마감)\)$", "", title[2]).strip()
     lines = [title[1], role]
     fields = list(summary.stripped_strings)

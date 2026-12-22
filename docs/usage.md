@@ -74,3 +74,25 @@ Ollama에 qwen3.5:9b를 준비하고 아래 형식의 입력을 data/postings/12
 - raw_review.decision은 모델 의견입니다. prediction.decision은 최소 경력·예외와 근거 부족을 반영한 검토 의견입니다. 지원과 제출은 자동으로 진행하지 않습니다.
 - data/evaluation_split.json에 holdout 배열을 두고 각 항목의 id에 공고 번호 문자열을 넣으면 분석 명령에서 해당 번호를 차단합니다. 평가용 입력과 정답은 Git에 올리지 않습니다.
 - 모델이 조건을 하나도 반환하지 않으면 주요업무와 담당업무 아래의 글머리표만 복원합니다. 결과에 extraction_fallback이 있으면 자격요건을 원문에서 확인하세요.
+
+## 로컬 예약 실행
+
+Windows에서 프로젝트 전용 Node 24.24.0과 n8n 2.50.17을 사용합니다. 시스템 Node는 변경하지 않습니다. 아래 설치와 등록은 새 환경에서 한 번만 진행합니다. 수집 설정, 확장 프로필, Ollama 모델이 먼저 필요합니다.
+
+~~~powershell
+npm.cmd install --prefix data/node-runtime node-win-x64@24.24.0
+$env:Path="$PWD\data\node-runtime\node_modules\node-win-x64\bin;$env:Path"
+node "$env:ProgramFiles\nodejs\node_modules\npm\bin\npm-cli.js" install --prefix data/n8n-runtime n8n@2.50.17 --legacy-peer-deps
+$env:N8N_USER_FOLDER="$PWD\data\n8n-home"
+$cli='data/n8n-runtime/node_modules/n8n/bin/n8n'
+node $cli import:workflow --input=daily-workflow.json
+node $cli publish:workflow --id=DailyJobsLocal01
+~~~
+
+작업 스케줄러에서 현재 사용자 로그인 시 JobApplicationDailyLocal을 실행합니다. 로그인한 사용자 권한으로만 실행하고 실행 시간 제한을 해제합니다. 시작 위치는 저장소 루트, 실행 프로그램은 프로젝트의 `.venv\Scripts\pythonw.exe` 절대 경로, 인수는 `-X utf8 -m src.start_background`입니다. 이 프로그램이 start-daily.ps1을 콘솔 없이 실행합니다. 별도 서버를 중복 실행하지 않습니다.
+
+- FastAPI는 127.0.0.1:18761, n8n은 127.0.0.1:18762에서 동작합니다. 오전 10시부터 23시 30분까지 매 30분과 n8n 시작 시 실행 상태를 확인합니다. 그날 작업이 완료되면 공고를 새로 수집하지 않습니다.
+- /daily/collect는 검색과 당일 목록 확정, /daily/next는 한 건 처리, /daily/finish는 목록 저장과 알림을 담당합니다. 각 요청은 POST이며 X-Workflow 헤더 값은 daily입니다. 로컬 단일 워커로 운영합니다.
+- data/daily/YYYY-MM-DD.txt에서 결과를 확인합니다. 같은 날짜의 JSON은 진행 기록입니다. 수집 실패는 검색 기록과 n8n 실행 이력에서 확인합니다. 본문 확인이 필요한 공고와 두 번 실패한 분석은 결과 파일에서 별도로 확인합니다.
+- 현재 공고의 모델 분석 중 다음 한 건의 상세 본문을 수집합니다. 상세 요청은 하나씩 진행하며 기존 요청 간격을 유지합니다. 하루 한 번 기존 사람인 추천 공고도 원문을 재확인합니다. 변경 없는 공고는 재분석과 신규 추천에서 제외하고, 마감이 확인되면 목록에서 내립니다. 공고가 없거나 추천이 없어도 완료 알림을 요청합니다. Windows 알림 설정에 따라 배너가 보이지 않을 수 있습니다.
+- 옵시디언의 채용공고 목록은 현재 유효한 사람인 추천을 공고 번호별로 한 번씩 마감 순으로 표시합니다. 직무명이 원문 링크입니다. 마감 시각 경과, 명시적 마감, 지원 완료 이후 상태는 제외합니다. 조회 실패를 마감으로 간주하지 않습니다. 이전 날짜의 상세 기록과 DB 이력은 보존합니다.

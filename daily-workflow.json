@@ -1,0 +1,268 @@
+{
+  "id": "DailyJobsLocal01",
+  "name": "채용공고 수집과 추천",
+  "active": false,
+  "nodes": [
+    {
+      "id": "job-0",
+      "name": "로그인 후 누락 확인",
+      "type": "n8n-nodes-base.n8nTrigger",
+      "parameters": {
+        "events": [
+          "init"
+        ]
+      },
+      "position": [
+        0,
+        0
+      ],
+      "typeVersion": 1
+    },
+    {
+      "id": "job-1",
+      "name": "오전 10시 및 중단 복구",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 0,30 10-23 * * *"
+            }
+          ]
+        }
+      },
+      "position": [
+        0,
+        190
+      ],
+      "typeVersion": 1.2
+    },
+    {
+      "id": "job-2",
+      "name": "신규 공고 수집",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:18761/daily/collect",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Workflow",
+              "value": "daily"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 1500000
+        }
+      },
+      "position": [
+        260,
+        80
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "id": "job-3",
+      "name": "분석 대상 남음",
+      "type": "n8n-nodes-base.if",
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "test-next",
+              "leftValue": "={{ $json.next }}",
+              "rightValue": "next",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "position": [
+        530,
+        80
+      ],
+      "typeVersion": 2.2
+    },
+    {
+      "id": "job-4",
+      "name": "한 건 분석 및 저장",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:18761/daily/next",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Workflow",
+              "value": "daily"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 1500000
+        }
+      },
+      "position": [
+        800,
+        -120
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "id": "job-5",
+      "name": "목록 작성 필요",
+      "type": "n8n-nodes-base.if",
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "test-finish",
+              "leftValue": "={{ $json.next }}",
+              "rightValue": "finish",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "position": [
+        800,
+        180
+      ],
+      "typeVersion": 2.2
+    },
+    {
+      "id": "job-6",
+      "name": "추천 목록과 Windows 알림",
+      "type": "n8n-nodes-base.httpRequest",
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:18761/daily/finish",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Workflow",
+              "value": "daily"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 1500000
+        }
+      },
+      "position": [
+        1080,
+        180
+      ],
+      "typeVersion": 4.2
+    }
+  ],
+  "connections": {
+    "로그인 후 누락 확인": {
+      "main": [
+        [
+          {
+            "node": "신규 공고 수집",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "오전 10시 및 중단 복구": {
+      "main": [
+        [
+          {
+            "node": "신규 공고 수집",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "신규 공고 수집": {
+      "main": [
+        [
+          {
+            "node": "분석 대상 남음",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "분석 대상 남음": {
+      "main": [
+        [
+          {
+            "node": "한 건 분석 및 저장",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "목록 작성 필요",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "한 건 분석 및 저장": {
+      "main": [
+        [
+          {
+            "node": "분석 대상 남음",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "목록 작성 필요": {
+      "main": [
+        [
+          {
+            "node": "추천 목록과 Windows 알림",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Seoul",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}

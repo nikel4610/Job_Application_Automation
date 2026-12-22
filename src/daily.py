@@ -1,0 +1,213 @@
+"""Single-worker daily queue. n8n receives counters only, never resume excerpts."""
+
+import json
+import http.client
+import subprocess
+import threading
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from fastapi import APIRouter, Header, HTTPException
+
+from src import analyze_posting as engine, job_store
+from src.collection.site_search import discover, fetch_details
+
+router = APIRouter()
+lock = threading.Lock()
+
+
+def save(path, obj):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf8")
+    temp.replace(path)
+
+
+def collect(root, day):
+    config = json.loads((root / "search_config.json").read_text(encoding="utf-8-sig"))
+    report = discover(config, ["saramin"], 0, root)
+    save(root / "daily" / (day + "-search.json"), report)
+    if not report["searches"] or any(s["status"] == "error" for s in report["searches"]):
+        raise HTTPException(503, "search_failed")
+    queue = []
+    # Recover outstanding work that dropped out of today's top listings.
+    for previous in sorted((root / "daily").glob("????-??-??.json"), reverse=True):
+        old = json.loads(previous.read_text(encoding="utf8"))
+        if "completed" in old:
+            break
+        queue.extend(r for r in old["queue"] if r["status"] == "pending")
+        break
+    seen = {row["id"] for row in queue}
+    with job_store.database(root) as db:
+        for row in report["items"]:
+            if row["id"] in seen or engine.reserved(row["id"]):
+                continue
+            item = job_store.current(db, ("saramin", row["id"]))
+            seen.add(row["id"])
+            if item and (job_store.blocked(item, job_store.now()) or analyzed(db, item)):
+                continue
+            if item or row["status"] == "needs_body":
+                queue.append({"id": row["id"], "career": row["career"], "status": "pending"})
+        # Recheck open recommendations once per day, even if no longer in the top results.
+        pending_ids = {row["id"] for row in queue}
+        for job in job_store.listing(db, recommendations=True):
+            number = job["id"]
+            if job["platform"] == "saramin" and number not in pending_ids and not engine.reserved(number):
+                queue.append({"id": number, "career": "", "status": "pending", "refresh": True})
+    return {"started": job_store.now(), "queue": queue}
+
+
+def analyzed(db, item):
+    return db.execute(
+        "SELECT 1 FROM reports WHERE site=? AND number=? AND version=? AND profile='extended'",
+        (item["site"], item["number"], item["version"]),
+    ).fetchone()
+
+
+def prepare(root, row):
+    """Fetch outside the transaction. Only the main thread writes the daily file."""
+    if engine.reserved(row["id"]):
+        row["status"] = "excluded"
+        return
+    key = ("saramin", row["id"])
+    with job_store.database(root) as db:
+        item = job_store.current(db, key)
+        if item and job_store.blocked(item, job_store.now()):
+            row["status"] = "excluded"
+            return
+    if item and not row.get("refresh"):
+        return
+    detail = dict(row, platform="saramin", status="needs_body")
+    fetch_details([detail], 1, root)
+    if detail["status"] == "detail_error" and detail.get("reason", "").startswith(("HTTP Error 403", "HTTP Error 429")):
+        raise HTTPException(503, "detail_access_limited")
+    if detail["status"] in ("detail_error", "closed", "review_employment"):
+        row.update(status=detail["status"], reason=detail.get("reason", "")[:120])
+    elif row.pop("refresh", False) and detail["status"] in ("duplicate", "stale"):
+        row["status"] = "unchanged"
+
+
+def process(root, row, following=None):
+    prepare(root, row)
+    if row["status"] != "pending":
+        return
+    key = ("saramin", row["id"])
+    with job_store.database(root) as db:
+        item = job_store.current(db, key)
+        if not item or job_store.blocked(item, job_store.now()):
+            row["status"] = "excluded"
+            return
+        row["version"] = item["version"]
+        if analyzed(db, item):
+            row["status"] = "done"
+            return
+    # One network worker, one model call. Wait for both before committing queue state.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        upcoming = pool.submit(prepare, root, following) if following else None
+        analyze_one(row, json.loads(item["source"]))
+        if upcoming:
+            upcoming.result()
+
+
+def analyze_one(row, source):
+    from src.api import Posting, analyze
+
+    try:
+        analyze(Posting(**source))
+        row["status"] = "done"
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            row["status"] = "excluded"
+        elif exc.status_code in (502, 504):
+            row["attempts"] = row.get("attempts", 0) + 1
+            row["status"] = "failed" if row["attempts"] >= 2 else "pending"
+            row["reason"] = exc.detail
+        else:
+            raise
+
+
+def notify(path, count, failures):
+    script = Path(__file__).with_name("notify.ps1")
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", str(script),
+         str(path), str(count), str(failures)],
+        check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
+def finish(root, day, state):
+    targets = {(r["id"], r["version"]) for r in state["queue"] if r["status"] == "done"}
+    issues = [r for r in state["queue"] if r["status"] in ("failed", "detail_error", "review_employment")]
+    with job_store.database(root) as db:
+        rows = [j for j in job_store.listing(db, recommendations=True)
+                if j["platform"] == "saramin" and (j["id"], j["version"]) in targets]
+    path = root / "daily" / (day + ".txt")
+    lines = [f"{day} 채용공고 추천", f"대상 {len(state['queue'])}건 · 분석 완료 {len(targets)}건 · 추천 {len(rows)}건 · 확인 필요 {len(issues)}건"]
+    for job in rows:
+        lines.extend(["", f"{job['company']} | {job['role']}", f"{job['decision']} · {job['resume']}",
+                      f"마감 {job['deadline'] or '원문 확인'}", job["url"]])
+    if issues:
+        lines.append("\n직접 확인할 공고")
+        for row in issues:
+            lines.append(f"{row['status']} https://www.saramin.co.kr/zf_user/jobs/view?rec_idx={row['id']}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    notify(path, len(rows), len(issues))
+    state.update(completed=job_store.now(), recommendations=len(rows), issues=len(issues))
+
+
+def check_model():
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=5)
+    try:
+        conn.request("GET", "/api/tags")
+        models = json.load(conn.getresponse())["models"]
+        if not any(m["name"] == engine.MODEL for m in models):
+            raise HTTPException(503, "model_missing")
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as exc:
+        raise HTTPException(503, "model_unavailable") from exc
+    finally:
+        conn.close()
+
+
+def step(action, now):
+    if now.hour < 10:
+        return {"next": "stop", "reason": "early"}
+    root = engine.DATA
+    day = now.date().isoformat()
+    path = root / "daily" / (day + ".json")
+    path.parent.mkdir(exist_ok=True)
+    if path.exists():
+        state = json.loads(path.read_text(encoding="utf8"))
+    elif action == "collect":
+        state = collect(root, day)
+        save(path, state)
+    else:
+        return {"next": "stop", "reason": "not_started"}
+    if "completed" in state:
+        return {"next": "stop", "reason": "completed"}
+    queue = state["queue"]
+    pending = next((r for r in queue if r["status"] == "pending"), None)
+    if pending and action == "next":
+        check_model()
+        following = next((r for r in queue if r is not pending and r["status"] == "pending"), None)
+        try:
+            process(root, pending, following)
+        finally:
+            save(path, state)
+    elif not pending and action == "finish":
+        finish(root, day, state)
+        save(path, state)
+        return {"next": "stop", "recommendations": state["recommendations"], "issues": state["issues"]}
+    left = sum(r["status"] == "pending" for r in queue)
+    return {"next": "next" if left else "finish", "remaining": left}
+
+
+@router.post("/daily/{action}")
+def daily(action: str, x_workflow: str = Header()):
+    if action not in ("collect", "next", "finish") or x_workflow != "daily":
+        raise HTTPException(400, "invalid_action")
+    if not lock.acquire(blocking=False):
+        return {"next": "stop", "reason": "busy"}
+    try:
+        return step(action, datetime.now(job_store.KST))
+    finally:
+        lock.release()

@@ -1,0 +1,206 @@
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from src import daily, job_store
+
+
+class DailyTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(daily.engine, "DATA", self.root))
+        (self.root / "search_config.json").write_text("{}")
+        self.now = datetime(2026, 12, 22, 11, 30, tzinfo=job_store.KST)
+        self.search = self.enterContext(patch.object(daily, "discover"))
+        self.search.return_value = {"searches": [{"status": "ok"}], "items": []}
+        self.enterContext(patch.object(daily, "check_model"))
+        self.toast = self.enterContext(patch.object(daily, "notify"))
+        self.analyze = self.enterContext(patch("src.api.analyze"))
+
+    def add(self, number):
+        job = dict(platform="saramin", id=number, career="", company="회사", role="직무",
+                   text="회사\n직무\n공고", url="https://www.saramin.co.kr/job-search/view?rec_idx="+number,
+                   collected_at=job_store.now(), status="known")
+        with job_store.database(self.root) as db:
+            job_store.save_job(db, job)
+        self.search.return_value["items"].append(job)
+
+    def run_step(self, action):
+        return daily.step(action, self.now)["next"]
+
+    def test_late_start_restart_and_repeat(self):
+        self.assertEqual(daily.step("collect", self.now.replace(hour=9))["reason"], "early")
+        self.search.assert_not_called()
+        self.add("1")
+        self.add("2")
+        self.assertEqual(self.run_step("collect"), "next")
+        self.assertEqual(self.run_step("next"), "next")
+        self.assertEqual(self.run_step("collect"), "next")
+        self.assertEqual(self.run_step("next"), "finish")
+        self.assertEqual(self.run_step("finish"), "stop")
+        self.assertEqual(self.run_step("collect"), "stop")
+        self.assertEqual([c.args[0].url[-1] for c in self.analyze.call_args_list], ["1", "2"])
+        self.toast.assert_called_once()
+        self.search.assert_called_once()
+
+    def test_excluded_and_reserved(self):
+        self.add("1")
+        self.add("2")
+        with job_store.database(self.root) as db:
+            job_store.set_status(db, ("saramin", "1"), "지원 완료")
+        (self.root / "evaluation_split.json").write_text('{"holdout":[{"id":"2"}]}')
+        self.assertEqual(self.run_step("collect"), "finish")
+        self.analyze.assert_not_called()
+
+    def test_search_failure_is_not_empty(self):
+        self.search.return_value["searches"][0]["status"] = "error"
+        with self.assertRaises(HTTPException):
+            self.run_step("collect")
+        self.toast.assert_not_called()
+        self.assertFalse((self.root / "daily/2026-12-22.json").exists())
+
+    def test_notification_retry(self):
+        self.now = self.now.replace(hour=10, minute=0)
+        self.assertEqual(self.run_step("collect"), "finish")
+        self.toast.side_effect = OSError()
+        with self.assertRaises(OSError):
+            self.run_step("finish")
+        self.toast.side_effect = None
+        self.assertEqual(self.run_step("collect"), "finish")
+        self.assertEqual(self.run_step("finish"), "stop")
+        self.search.assert_called_once()
+
+    def test_bounded_retry(self):
+        self.add("3")
+        self.analyze.side_effect = HTTPException(502, "model_error")
+        self.run_step("collect")
+        self.assertEqual(self.run_step("next"), "next")
+        self.assertEqual(self.run_step("next"), "finish")
+        self.run_step("finish")
+        self.assertEqual(self.toast.call_args.args[2], 1)
+
+
+    def test_report_and_saved_analysis_recovery(self):
+        self.add("4")
+        self.run_step("collect")
+        with job_store.database(self.root) as db:
+            db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?)",
+                       ("saramin", "4", 1, "a.json", "fake", "extended",
+                        '{"decision":"지원","recommendation":"automation"}'))
+        self.assertEqual(self.run_step("next"), "finish")
+        self.analyze.assert_not_called()
+        self.run_step("finish")
+        path = self.root / "daily/2026-12-22.txt"
+        result = path.read_text(encoding="utf-8-sig")
+        self.assertIn("회사 | 직무", result)
+        self.assertIn("지원 · automation", result)
+        self.assertIn("rec_idx=4", result)
+        self.toast.assert_called_once_with(path, 1, 0)
+
+    def test_busy_and_early(self):
+        with daily.lock:
+            self.assertEqual(daily.daily("collect", "daily")["reason"], "busy")
+        self.search.assert_not_called()
+
+    def test_model_unavailable_keeps_job_pending(self):
+        self.add("5")
+        self.run_step("collect")
+        with patch.object(daily, "check_model", side_effect=HTTPException(503)):
+            with self.assertRaises(HTTPException):
+                self.run_step("next")
+        self.assertEqual(self.run_step("collect"), "next")
+        self.analyze.assert_not_called()
+
+    def test_fetch_overlaps_analysis_and_is_not_repeated(self):
+        from threading import Event
+
+        self.add("1")
+        second = dict(self.search.return_value["items"][0], id="2", status="needs_body",
+                      url="https://www.saramin.co.kr/job-search/view?rec_idx=2")
+        self.search.return_value["items"].append(second)
+        self.run_step("collect")
+        analyzing, stored = Event(), Event()
+
+        def fetch(items, limit, root):
+            self.assertTrue(analyzing.wait(3))
+            with job_store.database(root) as db:
+                job_store.save_job(db, second)
+            items[0]["status"] = "new"
+            stored.set()
+
+        def analyze(posting):
+            analyzing.set()
+            self.assertTrue(stored.wait(3))
+
+        self.analyze.side_effect = analyze
+        with patch.object(daily, "fetch_details", side_effect=fetch) as request:
+            self.assertEqual(self.run_step("next"), "next")
+            self.assertEqual(self.run_step("next"), "finish")
+            request.assert_called_once()
+        self.assertEqual(self.analyze.call_count, 2)
+
+    def test_refresh_duplicate_and_confirm_closure(self):
+        from src.collection import site_search
+        from src.export_obsidian import open_jobs
+
+        self.add("1")
+        self.add("2")
+        with job_store.database(self.root) as db:
+            for num in ("1", "2"):
+                db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?)",
+                           ("saramin", num, 1, "a.json", "test", "extended",
+                            '{"decision":"지원","recommendation":"automation"}'))
+        self.search.return_value["items"] *= 2
+        self.run_step("collect")
+        closed = ('<div class="jv_detail"><div class="user_content jobsViewDetail_1"></div></div>'
+                  '<div class="jv_howto">접수 종료</div>').encode()
+        def fetch(url):
+            if url.endswith("=1"):
+                return closed
+            raise OSError("offline")
+
+        with patch.object(site_search, "read_page", side_effect=fetch) as read, \
+                patch.object(site_search.time, "sleep"):
+            self.assertEqual(self.run_step("next"), "next")
+            self.assertEqual(self.run_step("next"), "finish")
+            self.assertEqual(read.call_count, 2)
+        self.analyze.assert_not_called()
+        rows = open_jobs(self.root, job_store.now())
+        self.assertEqual(len(rows), 1)
+        self.assertIn("rec_idx=2)", rows[0])
+        with job_store.database(self.root) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM reports").fetchone()[0], 2)
+
+    def test_unchanged_recommendation_is_not_analyzed_or_notified_again(self):
+        self.add("1")
+        with job_store.database(self.root) as db:
+            db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?)",
+                       ("saramin", "1", 1, "a.json", "test", "extended",
+                        '{"decision":"지원","recommendation":"automation"}'))
+        self.search.return_value["items"].clear()
+        self.assertEqual(self.run_step("collect"), "next")
+        with patch.object(daily, "fetch_details",
+                          side_effect=lambda items, limit, root: items[0].update(status="duplicate")):
+            self.assertEqual(self.run_step("next"), "finish")
+        self.analyze.assert_not_called()
+        self.run_step("finish")
+        self.assertEqual(self.toast.call_args.args[1], 0)
+
+    def test_access_limit_during_prefetch_preserves_finished_row(self):
+        self.add("1")
+        self.search.return_value["items"].append(dict(id="2", status="needs_body", career=""))
+        self.run_step("collect")
+        def limited(items, limit, root):
+            items[0].update(status="detail_error", reason="HTTP Error 429: retry later")
+        with patch.object(daily, "fetch_details", side_effect=limited):
+            with self.assertRaises(HTTPException) as error:
+                self.run_step("next")
+            self.assertEqual(error.exception.detail, "detail_access_limited")
+        import json
+        queue = json.loads((self.root / "daily/2026-12-22.json").read_text(encoding="utf8"))["queue"]
+        self.assertEqual([r["status"] for r in queue], ["done", "pending"])
+        self.analyze.assert_called_once()

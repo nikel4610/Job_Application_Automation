@@ -329,13 +329,18 @@ def analyze(job, profiles, folder, experience_map=None, *, profile_info=None):
     return path
 
 
-def load_posting(key, platform):
-    """Check evaluation and application state before loading profiles or running a model."""
+def reserved(key):
     split_file = DATA / "evaluation_split.json"
     if split_file.exists():
         split = json.loads(split_file.read_text(encoding="utf-8-sig"))
-        if key in {str(row["id"]) for row in split["holdout"]}:
-            raise ValueError("Reserved for final evaluation")
+        return key in {str(row['id']) for row in split['holdout']}
+    return False
+
+
+def load_posting(key, platform):
+    """Check evaluation and application state before loading profiles or running a model."""
+    if reserved(key):
+        raise ValueError("Reserved for final evaluation")
 
     if platform or (DATA / "jobs.sqlite3").exists():
         identity = (platform or "saramin", key)
