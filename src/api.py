@@ -56,6 +56,9 @@ def analyze(posting: Posting):
         job = json.loads(item["source"])
     ensure_open(item)
 
+    issue = engine.source_issue(job["text"].splitlines(), engine.role_parts(job))
+    if issue:
+        raise HTTPException(422, issue)
     try:
         profiles, mapping, info = engine.load_profile("extended")
     except (OSError, ValueError, KeyError) as exc:

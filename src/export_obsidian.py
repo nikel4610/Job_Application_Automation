@@ -10,11 +10,11 @@ from datetime import date, datetime
 from pathlib import Path
 
 from src import job_store
-from src.daily_report import ISSUE_STATUSES
+from src.daily_report import ISSUE_STATUSES, role_count
 
 LABELS = {"automation": "AI 업무 자동화 및 시스템 운영", "data_engineer": "데이터 엔지니어"}
 STATUS = {
-    "pending": "분석 대기", "done": "분석 완료", "review_employment": "고용형태 확인",
+    "review_roles": "직무 구분 확인", "pending": "분석 대기", "done": "분석 완료", "review_employment": "고용형태 확인",
     "failed": "분석 실패", "detail_error": "본문 확인 필요", "excluded": "제외",
     "unchanged": "변경 없음", "known": "기존 공고", "needs_body": "본문 미수집", "closed": "마감",
 }
@@ -57,7 +57,7 @@ def snapshot(root, day, results, state, db):
     failed = any(s["status"] == "error" for s in results["searches"])
     phase = "검색 오류" if failed else ("완료" if state.get("completed") else "처리 중")
     counts = Counter(r["status"] for r in queue.values())
-    shared = [f"**{phase}** · 검색 {len(results['items'])}건 · 처리 대상 {len(queue)}건 · 분석 완료 {counts['done']}건 · 대기 {counts['pending']}건",
+    shared = [f"**{phase}** · 검색 {len(results['items'])}건 · 처리 대상 {len(queue)}건 · 분석 완료 {counts['done']}건 · 분석 직무 {role_count(queue.values())}개 · 대기 {counts['pending']}건",
               "", "> 자동 갱신 영역입니다. 직접 쓴 내용은 아래 개인 메모에 남겨 주세요.", ""]
     table = ["| 회사 · 공고 | 직무 | 지역 | 경력 | 마감 | 처리 상태 | 본문 |",
              "|---|---|---|---|---|---|---|"]
@@ -98,20 +98,34 @@ def snapshot(root, day, results, state, db):
         excluded = blocked or ("이전 버전" if item["version"] != task["version"] else None)
         dest = summaries if not excluded and decision in ("지원", "검토 후 지원") else others
         status_text = f"{decision} · {excluded}" if excluded else decision
+        if pred.get("roles"):
+            visible = job_store.recommended_roles(pred) or pred["roles"]
+            role = "<br>".join(clean(r["role"]) for r in visible)
+            resume = "<br>".join(LABELS.get(r["recommendation"], "직접 확인") for r in visible)
+            status_text = "<br>".join(r["decision"] for r in visible)
+            if excluded:
+                status_text += f" · {excluded}"
         dest.append(f"| {link} | {role} | {status_text} | {resume} | {deadline} | [[#공고 {number}\\|확인]] |")
         report = root / "results" / "saramin" / number / row["filename"]
         details.extend([f"### 공고 {number}", "", f"**{link} · {role}**", "",
                         f"{status_text} · {resume} · [전체 분석 JSON]({report.resolve().as_uri()})", ""])
-        levels = Counter(pred.get("levels", {}).values())
-        if levels:
-            details.extend(["조건별 판정  " + " · ".join(f"{clean(k)} {n}건" for k, n in levels.items()), ""])
-        for group, checks in pred["review_queue"].items():
-            if checks:
-                details.append(f"**{clean(group)}**")
-                for check in checks:
-                    why = " / ".join(clean(x) for x in check.get("reasons", []))
-                    details.append(f"- {clean(check['quote'])}" + (f" ({why})" if why else ""))
-                details.append("")
+        for position in pred.get("roles", [pred]):
+            if "roles" in pred:
+                label = LABELS.get(position["recommendation"], "직접 확인")
+                details.extend([f"#### {clean(position['role'])} · {position['decision']} · {label}", ""])
+                note = position.get("exclusion") or position.get("hold_reason")
+                if note:
+                    details.extend([clean(note), ""])
+            levels = Counter(position.get("levels", {}).values())
+            if levels:
+                details.extend(["조건별 판정  " + " · ".join(f"{clean(k)} {n}건" for k, n in levels.items()), ""])
+            for group, checks in position["review_queue"].items():
+                if checks:
+                    details.append(f"**{clean(group)}**")
+                    for check in checks:
+                        why = " / ".join(clean(x) for x in check.get("reasons", []))
+                        details.append(f"- {clean(check['quote'])}" + (f" ({why})" if why else ""))
+                    details.append("")
     header = ["| 회사 · 공고 | 직무 | 지원 의견 | 이력서 | 마감 | 상세 |", "|---|---|---|---|---|---|"]
     search = [f"# {day} 수집 결과", "", *shared, *table]
     resume = [f"# {day} 이력서 추천", "", *shared, f"## 지원 추천 및 검토 후 지원 {len(summaries)}건", "",

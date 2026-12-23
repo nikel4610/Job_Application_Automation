@@ -29,6 +29,8 @@ class PostingTests(unittest.TestCase):
                 app, "generate", side_effect=[(x, {}) for x in (self.posting, self.match, self.review)]) as model:
             path = app.analyze(self.job, self.profiles, Path(folder))
             self.assertEqual([c.args[0] for c in model.call_args_list], ["extract", "match", "review"])
+            reason = model.call_args_list[-1].args[2]["properties"]["reason"]
+            self.assertEqual(reason, {"type": "string", "minLength": 1, "maxLength": 160})
             for call in model.call_args_list:
                 payload = call.args[1]
                 self.assertNotIn("비공개판단", str(payload))
@@ -36,6 +38,19 @@ class PostingTests(unittest.TestCase):
                 self.assertNotIn("reference", payload)
             self.assertEqual(list(model.call_args_list[0].args[1]), ["posting"])
             return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_source_review_before_generation(self):
+        with patch.object(app, "generate") as model:
+            for detail, reason in [
+                ("담당업무\n운영\n지원자격\n경력\n- 관련 경력\n주요업무\n개발\n자격요건\n신입", "review_roles"),
+                ("직종 선택 : 개발 > 서버\n선택 : 개발 > 운영\n근무지 주소 서울", "manual_body_required"),
+            ]:
+                with self.assertRaisesRegex(ValueError, reason):
+                    app.analyze({"text": "회사\n채용\n"+detail}, self.profiles, Path("."))
+            model.assert_not_called()
+        self.assertIsNone(app.source_issue(["회사", "안전 부문 채용", "위험성 평가"]))
+        self.assertIsNone(app.source_issue(["회사", "직무", "주요업무", "담당업무", "자격요건", "지원자격"]))
+        self.assertIsNone(app.source_issue(["회사", "직무", "담당업무", "개발", "직종 선택 : 개발 > 서버"]))
 
     def test_cli_profile_selection_and_saved_versions(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(app, "DATA", Path(folder)):

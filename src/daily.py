@@ -61,10 +61,18 @@ def collect(root, day):
 
 
 def analyzed(db, item):
-    return db.execute(
-        "SELECT 1 FROM reports WHERE site=? AND number=? AND version=? AND profile='extended'",
+    row = db.execute(
+        """SELECT prediction FROM reports WHERE site=? AND number=? AND version=? AND profile='extended'
+           ORDER BY filename DESC LIMIT 1""",
         (item["site"], item["number"], item["version"]),
     ).fetchone()
+    if not row:
+        return 0
+    lines = json.loads(item["source"])["text"].splitlines()
+    if engine.needs_split(lines):
+        # A legacy report may combine unrelated positions. Never reuse it as a per-role report.
+        return len(json.loads(row["prediction"]).get("roles", []))
+    return 1
 
 
 def prepare(root, row):
@@ -108,15 +116,24 @@ def process(root, row, following=None):
             row["status"] = "excluded"
             return
         row["version"] = item["version"]
-        if analyzed(db, item):
-            row["status"] = "done"
+        source = json.loads(item["source"])
+        parts = engine.role_parts(source)
+        issue = engine.source_issue(source["text"].splitlines(), parts)
+        if issue:
+            row.update(status="review_roles" if issue == "review_roles" else "detail_error", reason=issue)
+            return
+        cached = analyzed(db, item)
+        if cached:
+            row.update(status="done", role_count=cached)
             return
     # One network worker, one model call. Wait for both before committing queue state.
     with ThreadPoolExecutor(max_workers=1) as pool:
         upcoming = pool.submit(prepare, root, following) if following else None
         if lock.locked():
             current_stage = "analysis"
-        analyze_one(row, json.loads(item["source"]))
+        analyze_one(row, source)
+        if row["status"] == "done":
+            row["role_count"] = len(parts) or 1
         if upcoming:
             upcoming.result()
 

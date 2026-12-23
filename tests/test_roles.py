@@ -1,0 +1,140 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from src import analyze_posting as engine, daily, daily_report, export_obsidian, job_store
+from src.analysis.roles import split_roles, recommendation_block
+
+
+class PositionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(engine, "DATA", self.root))
+        self.text = (
+            "회사\n분야별 채용\n공통 자격요건\n- 학사\n"
+            "개발팀\n담당업무\n- 플랫폼 개발\n자격요건\n- 프로그래밍\n"
+            "영업팀\n주요업무\n- 고객 발굴\n지원자격\n- 제안서 작성\n"
+            "평택 운영팀\n주요업무\n- 시설 관리\n지원자격\n- 교대근무\n"
+            "근무조건\n정규직\n마감일 2099.01.01 12:00"
+        )
+        self.job = dict(platform="saramin", id="12", company="회사", role="분야별 채용",
+                        text=self.text, url="https://www.saramin.co.kr/job-search/view?rec_idx=12",
+                        collected_at=job_store.now())
+
+    def test_common_and_distinct_conditions(self):
+        parts = engine.role_parts(self.job)
+        self.assertEqual([p["role"] for p in parts], ["개발팀", "영업팀", "평택 운영팀"])
+        for i, part in enumerate(parts):
+            for token in ("학사", "정규직", "2099.01.01"):
+                self.assertIn(token, part["text"])
+            for j, token in enumerate(("프로그래밍", "제안서", "교대근무")):
+                self.assertEqual(token in part["text"], i == j)
+        self.assertEqual(recommendation_block(parts[-1]), "서울 외 근무지")
+
+    def test_link_layout_and_repeated_title(self):
+        lines = ("회사\n채용\n개발 (신입)\n상세 확인 및 지원하기 →\n주요 업무\n- 개발\n"
+                 "경력\n개발 (경력)\n상세 확인 및 지원하기 →\n주요 업무\n- 설계\n전형 절차\n면접").splitlines()
+        parts = split_roles(lines)
+        self.assertEqual(len(parts), 2)
+        self.assertNotIn("경력", parts[0]["text"])
+        self.assertIn("면접", parts[1]["text"])
+        lines[7] = lines[2]
+        self.assertFalse(split_roles(lines))
+
+    def test_duty_only_links_do_not_turn_interviews_into_qualifications(self):
+        source = dict(self.job, text=(
+            "회사\n직무별 채용\n서비스 기획\n상세 확인 및 지원하기 →\n주요 업무\n- 리서치\n"
+            "플랫폼 개발\n상세 확인 및 지원하기 →\n주요 업무\n- 플랫폼 관리\n전형 절차\n면접"
+        ))
+        parts = engine.role_parts(source)
+        self.assertEqual(len(parts), 2)
+        for part in parts:
+            lines = part["text"].splitlines()
+            data = {"required": [{"line": len(lines), "parts": ["면접"]}],
+                    "preferred": [], "additional": [], "duties": []}
+            engine.restore_role_sections(data, lines, part)
+            self.assertFalse(data["required"])
+            self.assertEqual(len(data["duties"]), 1)
+
+        output = {"prediction": {"decision": "지원", "recommendation": "automation", "checks": []},
+                  "evidence": {}, "profile": {"kind": "extended"}}
+        with patch.object(engine, "analyze_single", side_effect=lambda *args: json.loads(json.dumps(output))):
+            pred = engine.analyze_roles(source, parts, {}, None, None)["prediction"]
+        self.assertEqual(pred["decision"], "보류")
+        self.assertTrue(all("상세 링크" in r["hold_reason"] for r in pred["roles"]))
+
+    def test_saved_table_must_match_revision(self):
+        source = self.root / "table.html"
+        source.write_text(
+            '<div class="user_content"><table><tr><th>모집부문</th><th>담당업무</th>'
+            '<th>지원자격 및 우대사항</th></tr><tr><td>기획</td><td>자료 조사</td><td>통계</td></tr>'
+            '<tr><td>영업</td><td>수주</td><td>외국어</td></tr></table></div>', encoding="utf8")
+        lines = "회사\n전 부문\n모집부문\n담당업무\n지원자격 및 우대사항\n기획\n자료\n조사\n통계\n영업\n수주\n외국어".splitlines()
+        parts = split_roles(lines, [source])
+        self.assertEqual([p["role"] for p in parts], ["기획", "영업"])
+        self.assertIn("담당업무\n자료\n조사", parts[0]["text"])
+        self.assertNotIn("통계", parts[1]["text"])
+        lines[-1] = "변경된 조건"
+        self.assertFalse(split_roles(lines, [source]))
+
+    def test_recover_only_this_positions_bullets(self):
+        part = engine.role_parts(self.job)[0]
+        lines = part["text"].splitlines()
+        duty = lines.index("- 플랫폼 개발")+1
+        required = lines.index("- 프로그래밍")+1
+        data = {"required": [{"line": duty, "parts": ["플랫폼 개발"]}],
+                "duties": [], "preferred": [], "additional": []}
+        restored = engine.restore_role_sections(data, lines, part)
+        self.assertEqual(restored, [required])
+        self.assertEqual([r["line"] for r in data["duties"]], [duty])
+        self.assertEqual([r["line"] for r in data["required"]], [required])
+
+    def test_unmarked_shared_location_and_contract(self):
+        text = self.text.replace("공통 자격요건", "근무지역\n서울\n공통 자격요건")
+        text = text.replace("- 고객 발굴", "- 고객 발굴\n고용형태: 계약직")
+        parts = split_roles(text.splitlines())
+        self.assertTrue(all("근무지역\n서울" in p["text"] for p in parts))
+        self.assertIsNone(recommendation_block(parts[0]))
+        self.assertEqual(recommendation_block(parts[1]), "정규직 직접 지원 미확인")
+
+    def test_grouped_recommendations_and_cache(self):
+        with job_store.database(self.root) as db:
+            job_store.save_job(db, self.job)
+            db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?)",
+                       ("saramin", "12", 1, "001.json", "fake", "extended", '{"decision":"지원"}'))
+            self.assertFalse(daily.analyzed(db, job_store.current(db, ("saramin", "12"))))
+
+        def single(job, *args):
+            resume = "data_engineer" if job["role"] == "개발팀" else "automation"
+            return dict(prediction=dict(role=job["role"], decision="지원", recommendation=resume,
+                                        checks=[], review_queue={}), evidence={"name": job["role"]},
+                        profile={"kind": "extended"})
+
+        with patch.object(engine, "analyze_single", side_effect=single) as runner:
+            path = engine.analyze(self.job, {}, self.root / "results/saramin/12")
+        self.assertEqual(runner.call_count, 3)
+        data = json.loads(path.read_text(encoding="utf8"))
+        self.assertEqual(data["source"], self.job)
+        self.assertEqual(len(data["evidence"]["roles"]), 3)
+        self.assertEqual(data["prediction"]["roles"][-1]["decision"], "비추천")
+        row = {"id": "12", "status": "pending", "career": ""}
+        daily.process(self.root, row)
+        self.assertEqual(row["role_count"], 3)
+        state = {"queue": [row]}
+        (self.root / "daily").mkdir()
+        path, count, issues = daily_report.write_report(self.root, "2098-01-01", state)
+        text = path.read_text(encoding="utf-8-sig")
+        self.assertEqual((count, issues), (1, 0))
+        self.assertEqual(text.count("rec_idx=12"), 1)
+        self.assertIn("개발팀 · 지원 · data_engineer", text)
+        self.assertIn("영업팀 · 지원 · automation", text)
+        self.assertNotIn("평택", text)
+        with job_store.database(self.root) as db:
+            _, lines = export_obsidian.snapshot(self.root, "2098-01-01", {"items": [], "searches": []}, state, db)
+        summary, details = "\n".join(lines).split("## 공고별 확인 사항")
+        self.assertIn("개발팀<br>영업팀", summary)
+        self.assertNotIn("평택", summary)
+        self.assertIn("서울 외 근무지", details)
+        self.assertIn("분석 직무 3개", summary)

@@ -186,6 +186,10 @@ def sync(db, data):
                 save_report(db, path)
 
 
+def recommended_roles(prediction):
+    return [r for r in prediction.get("roles", []) if r["decision"] in ("지원", "검토 후 지원")]
+
+
 def listing(db, recommendations=False, at=None):
     at = at or now()
     for item in db.execute("""SELECT j.*, r.source, r.deadline, p.prediction
@@ -199,12 +203,14 @@ def listing(db, recommendations=False, at=None):
             blocked(item, at) or prediction.get("decision") not in ("지원", "검토 후 지원")
         ):
             continue
+        selected = recommended_roles(prediction)
         closed = item["closed_at"] or (item["deadline"] and item["deadline"] <= at)
         yield dict(
             platform=item["site"],
             id=item["number"],
             company=job["company"],
-            role=job["role"],
+            role=" / ".join(r["role"] for r in selected) if selected else job["role"],
+            recommended_roles=[{k: r[k] for k in ("role", "decision", "recommendation")} for r in selected],
             status="마감" if closed else ("수정" if item["version"] > 1 else "신규"),
             version=item["version"],
             deadline=item["deadline"],

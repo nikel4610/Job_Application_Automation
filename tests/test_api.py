@@ -45,6 +45,12 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await self.post(422, "empty_body")
         self.profile.assert_not_called()
 
+    async def test_multi_role_before_model(self):
+        self.data["text"] = "회사\n전부문 채용\n개발 및 영업"
+        await self.post(422, "review_roles")
+        self.profile.assert_not_called()
+        self.run_analysis.assert_not_called()
+
     async def test_holdout(self):
         (self.root / "evaluation_split.json").write_text('{"holdout":[{"id":123}]}')
         await self.post(409, "reserved")

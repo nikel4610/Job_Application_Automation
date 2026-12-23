@@ -14,6 +14,7 @@ if not __package__:  # Keep direct script execution compatible with module impor
 
 from src import job_store
 from src.analysis import review_policy as policy
+from src.analysis.roles import needs_split, split_roles, recommendation_block, restore_role_sections
 from src.analysis.conditions import (
     GROUPS,
     UNKNOWN,
@@ -142,7 +143,7 @@ def review_matches(call, posting, tasks, selected, versions, documents):
         levels=record(**{key: LEVEL for key in tasks}),
         decision={"enum": ["지원", "보류", "비추천"]},
         recommendation={"enum": [*ROLES, UNKNOWN]},
-        reason=TEXT,
+        reason={**TEXT, "maxLength": 160},
     )
     compact = {
         k: {name: t[name] for name in ("part", "logic", "ids", "level")} for k, t in tasks.items()
@@ -206,6 +207,30 @@ def validate_review(review, tasks, selected, entries):
         policy.check_context(task, entries)
 
 
+def role_parts(job):
+    lines = job["text"].splitlines()
+    if not needs_split(lines):
+        return []
+    paths = ()
+    number = str(job.get("id", ""))
+    if job.get("platform") == "saramin" and number.isdigit():
+        paths = sorted((DATA / "discovery/sources").glob("*/" + number + ".html"), reverse=True)
+    return split_roles(lines, paths)
+
+
+def source_issue(lines, parts=None):
+    """Keep ambiguous postings out of both fresh and cached comparisons."""
+    if needs_split(lines) and not (split_roles(lines) if parts is None else parts):
+        return "review_roles"
+    # A category listing can mention recruitment keywords without any job description.
+    if any(re.match(r"직종\s*선택\s*:", line) for line in lines) and not any(
+        re.search(r"업무|자격|요건|우대|담당|경험|수행", line)
+        for line in lines[2:] if not re.match(r"(?:직종\s*)?선택\s*:", line)
+    ):
+        return "manual_body_required"
+    return None
+
+
 def build_prediction(posting, lines, tasks, entries, selected, documents, review, versions):
     skipped = check_sections(posting, lines)
     tenure = policy.seniority(lines, entries)
@@ -225,16 +250,6 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
         "documents": documents["explicit"],
     }
     result["decision"] = policy.application_opinion(review["decision"], tasks, tenure, queue)
-    # Repeated headings within a single template are common. Count full sections.
-    headings = [re.sub("[^가-힣]", "", line) for line in lines]
-    sections = "".join("D" if h in ("담당업무", "주요업무") else "Q"
-                       if h in ("자격요건", "지원자격") else "" for h in headings)
-    if result["decision"] in ("지원", "검토 후 지원") and (
-        re.search(r"각\s*부문|부문별|직무별", lines[1] if len(lines) > 1 else "")
-        or sections.count("DQ") > 1
-    ):
-        result["decision"] = "보류"
-        result["checks"].append("여러 모집 직무의 조건이 섞였는지 원문 확인")
     # Unverified free text stays in raw_review. Display source excerpts instead.
     result["reason"] = version_reason(review["recommendation"], versions)
     for task in tasks.values():
@@ -267,6 +282,62 @@ def analyze(job, profiles, folder, experience_map=None, *, profile_info=None):
     lines = job["text"].splitlines()
     if not job["text"].strip():
         raise ValueError("Empty posting")
+    parts = role_parts(job)
+    issue = source_issue(lines, parts)
+    if issue:
+        raise ValueError(issue)
+    if parts:
+        report = analyze_roles(job, parts, profiles, experience_map, profile_info)
+    else:
+        report = analyze_single(job, profiles, experience_map, profile_info)
+    return save_analysis(report, folder)
+
+
+def analyze_roles(job, parts, profiles, experience_map, profile_info):
+    # Each model call sees a single position. Only the parent is a database revision.
+    started = time.perf_counter()
+    predictions, evidence, traces = [], {}, {}
+    for part in parts:
+        name = part["role"]
+        child = dict(job, text=part["text"], role=name)
+        child.pop("reference", None)
+        child.pop("manual", None)
+        report = analyze_single(child, profiles, experience_map, profile_info, part)
+        pred = report["prediction"]
+        pred["role"] = name
+        pred["source_lines"] = [part["start"], part["end"]]
+        block = recommendation_block(part)
+        if block:
+            pred["decision"] = "비추천"
+            pred["checks"].append(block)
+            pred["exclusion"] = block
+        elif part["linked_duties_only"]:
+            if pred["decision"] != "비추천":
+                pred["decision"] = "보류"
+            pred["hold_reason"] = "본문에 직무별 자격요건이 없어 상세 링크 확인 필요"
+            pred["checks"].append(pred["hold_reason"])
+        predictions.append(pred)
+        evidence[name] = report["evidence"]
+        traces[name] = {k: report[k] for k in (
+            "stages", "raw_extraction", "raw_review", "extraction_fallback", "restored_lines"
+        ) if k in report}
+        traces[name]["text"] = part["text"]
+
+    decisions = [p["decision"] for p in predictions]
+    best = next(d for d in ("지원", "검토 후 지원", "보류", "비추천") if d in decisions)
+    choices = {p["recommendation"] for p in predictions if p["decision"] in ("지원", "검토 후 지원")}
+    return {
+        "source": job, "model": MODEL, "profile": report["profile"], "prompts": PROMPTS,
+        "elapsed_seconds": round(time.perf_counter() - started, 3),
+        "prediction": {"decision": best, "recommendation": next(iter(choices)) if len(choices) == 1 else UNKNOWN,
+                       "roles": predictions},
+        "evidence": {"roles": evidence}, "role_analysis": traces,
+        "review_status": "직무별 근거 적합성 검토 필요",
+    }
+
+
+def analyze_single(job, profiles, experience_map, profile_info, part=None):
+    lines = job["text"].splitlines()
     entries, versions = catalog(profiles)
     policy.attach_spans(entries, experience_map)
     timings = {}
@@ -291,6 +362,13 @@ def analyze(job, profiles, folder, experience_map=None, *, profile_info=None):
             recover_sections(posting, lines)
         for field, n in field_lines.items():
             posting[field] = UNKNOWN if type(n) is int and n == 0 else lookup(lines, n)
+        restored = []
+        if part:
+            # The validated row title is authoritative, even if the model returned a career label.
+            posting["role"] = part["role"]
+            posting["company"] = lines[0]
+            posting.update({g: list(posting[g]) for g in (*GROUPS, "duties")})
+            restored = restore_role_sections(posting, lines, part)
         tasks = split_conditions(posting, lines)
         grouped = {group: {} for group in (*GROUPS, "duties")}
         for task in tasks.values():
@@ -331,8 +409,15 @@ def analyze(job, profiles, folder, experience_map=None, *, profile_info=None):
         "comparison": comparison,
         "review_status": "근거 적합성 검토 필요",
     }
+    if restored:
+        report["restored_lines"] = restored
     if fallback:
         report["extraction_fallback"] = "업무·요건 글머리표 복원 · 자격요건 직접 확인 필요"
+    return report
+
+
+def save_analysis(report, folder):
+    job = report["source"]
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
     tmp = path.with_suffix(".tmp")

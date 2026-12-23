@@ -1,0 +1,196 @@
+"""Split only recognizable recruitment layouts. All offsets refer to the original lines."""
+import re
+
+
+def heading(line):
+    return re.sub("[^가-힣]", "", line)
+
+
+def needs_split(lines):
+    headings = [heading(line) for line in lines]
+    sections = "".join("D" if h in ("담당업무", "주요업무") else "Q"
+                       if h in ("자격요건", "지원자격") else "" for h in headings)
+    title = lines[1] if len(lines) > 1 else ""
+    return bool(re.search(r"각\s*부문|부문별|직무별|(?<![가-힣])전\s*부문", title)
+                or sections.count("DQ") > 1 or headings.count("상세확인및지원하기") > 1)
+
+
+def table_rows(lines, paths):
+    """Trust saved HTML boundaries only if every row matches this exact text revision."""
+    from bs4 import BeautifulSoup
+
+    offsets = {0: 0}
+    text = ""
+    for i, line in enumerate(lines, 1):
+        text += re.sub(r"\s+", "", line)
+        offsets[len(text)] = i
+    for path in paths:
+        soup = BeautifulSoup(path.read_text(encoding="utf-8-sig"), "html.parser")
+        rows = []
+        for table in soup.select(".user_content table"):
+            active = False
+            for tr in table.find_all("tr"):
+                if tr.find_parent("table") is not table:
+                    continue
+                cells = [re.sub(r"\s+", "", c.get_text()) for c in tr.find_all(["td", "th"], recursive=False)]
+                if len(cells) >= 3 and cells[0] in ("모집분야", "모집부문") and cells[1] == "담당업무":
+                    active = True
+                    continue
+                if not active or not any(cells):
+                    continue
+                if len(cells) < 3 or not all(cells[:3]):
+                    rows = []
+                    break
+                row = "".join(cells)
+                if text.count(row) != 1:
+                    rows = []
+                    break
+                pos = text.index(row)
+                bounds = [pos]
+                for cell in cells[:3]:
+                    bounds.append(bounds[-1]+len(cell))
+                if not all(n in offsets for n in bounds):
+                    rows = []
+                    break
+                rows.append(tuple(offsets[n] for n in bounds))
+            else:
+                continue
+            break
+        if len(rows) >= 2 and all(a[3] <= b[0] for a, b in zip(rows, rows[1:])):
+            return rows
+    return []
+
+
+def role_rows(lines, headings, end):
+    links = [i for i in range(3, end) if headings[i] == "상세확인및지원하기"]
+    if len(links) >= 2:
+        rows = []
+        for i, nxt in zip(links, links[1:] + [end+1]):
+            stop = nxt - 1
+            if lines[stop-1] in ("신입", "경력", "신입/경력", "경력무관"):
+                stop -= 1
+            rows.append((i-1, i, stop))
+        return rows
+    duties = [i for i in range(3, end) if headings[i] in ("담당업무", "주요업무")]
+    starts = []
+    for i, stop in zip(duties, duties[1:] + [end]):
+        if not any(h in ("자격요건", "지원자격") for h in headings[i+1:stop]):
+            return []
+        start = i-1
+        for j in range(i-2, max(1, i-5), -1):
+            if lines[j] in ("경력", "신입", "신입/경력"):
+                start = j
+                break
+            if headings[j] in ("자격요건", "지원자격", "우대사항") or lines[j].startswith(("-", "ㆍ", "•", "·")):
+                break
+        starts.append(start)
+    return list(zip(starts, duties, starts[1:] + [end]))
+
+
+def split_roles(lines, paths=()):
+    headings = [heading(line) for line in lines]
+    end = next((i for i in range(2, len(lines)) if headings[i] in (
+        "근무조건", "근무환경", "전형절차", "채용절차", "공통사항", "접수기간및방법"
+    ) or lines[i].startswith("마감일 ")), len(lines))
+    table = any(headings[i] in ("모집분야", "모집부문") and headings[i+1] == "담당업무"
+                and "우대" in headings[i+2] for i in range(2, end-2))
+    if table:
+        rows = table_rows(lines, paths)
+    else:
+        rows = [(a, b, None, c) for a, b, c in role_rows(lines, headings, end)]
+    if len(rows) < 2 or any(stop > end for _, _, _, stop in rows):
+        return []
+    first = rows[0][0]
+    shared = []
+    for i in range(2, first-1, 2):
+        if lines[i] not in ("경력", "학력", "근무형태", "근무지역", "고용형태"):
+            break
+        shared.extend(lines[i:i+2])
+    common = next((i for i in range(2 + len(shared), first)
+                   if headings[i].startswith("공통") or re.match(r"^(?:근무형태|근무지역|고용형태)\s*[:：]", lines[i])), first)
+    shared.extend(lines[common:first])
+    parts = []
+    for start, body, qualification, stop in rows:
+        name = " ".join(lines[start:body]).strip("📋 ")
+        if not name or len(name) > 100 or name.startswith(("-", "ㆍ", "•", "·")) or stop <= body:
+            return []
+        if name in ("담당업무", "주요업무", "모집분야", "모집부문", "직무 소개"):
+            return []
+        detail = lines[body:stop]
+        if qualification is not None:
+            requirements = lines[qualification:stop]
+            if headings[qualification] not in ("자격요건", "지원자격"):
+                requirements = ["자격 및 우대사항", *requirements]
+            detail = ["담당업무", *lines[body:qualification], *requirements]
+        part = [lines[0], name, *shared, *detail, *lines[end:]]
+        linked_duties_only = headings[body] == "상세확인및지원하기" and not any(
+            re.search(r"지원자격|자격요건|필수요건|지원요건|지원조건|필수조건", h)
+            for h in headings[body:stop]
+        )
+        parts.append(dict(role=name, start=start+1, end=stop, text="\n".join(part),
+                          linked_duties_only=linked_duties_only,
+                          detail_start=3+len(shared), detail_end=2+len(shared)+len(detail)))
+    if len({p["role"] for p in parts}) != len(parts):
+        return []
+    return parts
+
+
+def restore_role_sections(posting, lines, part):
+    """Recover missing explicit bullets only inside this role, never in the shared footer."""
+    groups = {"담당업무": "duties", "주요업무": "duties", "자격요건": "required",
+              "지원자격": "required", "우대사항": "preferred", "우대조건": "preferred",
+              "자격및우대사항": "additional"}
+    if part["linked_duties_only"]:
+        # Application steps are not qualifications. Keep explicit shared conditions.
+        for group in set(groups.values()):
+            posting[group] = [
+                row for row in posting[group]
+                if row["line"] < part["detail_start"]
+                or (group == "duties" and row["line"] <= part["detail_end"])
+                or (part["detail_end"] < row["line"] <= len(lines) and group != "duties"
+                    and re.search("필수|우대|공통 자격", lines[row["line"]-1]))
+            ]
+    seen = {row["line"] for group in set(groups.values()) for row in posting[group]}
+    duty_lines = set()
+    section = None
+    restored = []
+    for n in range(part["detail_start"], part["detail_end"]+1):
+        line = lines[n-1]
+        label = heading(line)
+        if label in groups:
+            section = groups[label]
+            continue
+        if not section:
+            continue
+        bullet = re.match(r"^(?:[-ㆍ•·]|\*)\s*\S", line)
+        if not bullet and (section not in ("required", "preferred") or "상세 확인 및 지원하기" not in part["text"]):
+            continue
+        if re.search(r"(성별|경력|학력)\s*[:：]?\s*무관|^ㆍ신입 및 경력$", line):
+            continue
+        group = "preferred" if "우대" in line else section
+        if n in seen:
+            if section == "duties" and group == section:
+                duty_lines.add(n)
+            continue
+        posting[group].append({"line": n, "parts": [line]})
+        restored.append(n)
+    # A bullet under a dedicated duty heading must not become a hiring requirement.
+    for group in ("required", "preferred", "additional"):
+        for row in posting[group]:
+            if row["line"] in duty_lines:
+                posting["duties"].append(row)
+        posting[group] = [row for row in posting[group] if row["line"] not in duty_lines]
+    return restored
+
+
+def recommendation_block(part):
+    """A local assignment overrides a broad Seoul listing."""
+    location = re.search(r"(?m)^[•·ㆍ -]*근무(?:지(?:역)?|장소)\s*[:：]\s*([^\n]+)", part["text"])
+    outside = r"평택|호남권|경기|인천|제주|부산|대전|대구|광주|울산|세종|강원|충[남북]|전[남북]|경[남북]|판교|포항"
+    if re.search(rf"(?:^|[\s(【\[])(?:{outside})(?:시|도)?(?:\s|[)】\]]|$)", part["role"]) or (
+        location and "서울" not in location[1] and re.search(outside, location[1])
+    ):
+        return "서울 외 근무지"
+    if re.search(r"(?m)^[•·ㆍ -]*(?:고용|근무)형태\s*[:：]\s*(?:계약직|인턴|파견직)(?!.*[,/·]\s*정규직)", part["text"]):
+        return "정규직 직접 지원 미확인"
+    return None

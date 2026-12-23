@@ -32,6 +32,17 @@ class DailyTests(unittest.TestCase):
     def run_step(self, action):
         return daily.step(action, self.now)["next"]
 
+    def test_review_roles_precedes_cached_analysis(self):
+        self.add("1")
+        self.run_step("collect")
+        item = {"source": '{"text":"회사\\n각 부문별 채용"}', "version": "1"}
+        with patch.object(job_store, "current", return_value=item), patch.object(job_store, "blocked", return_value=None), \
+                patch.object(daily, "analyzed", return_value=True):
+            self.assertEqual(self.run_step("next"), "finish")
+        snapshot = daily.snapshot(self.root, "2026-12-22")
+        self.assertEqual((snapshot["issues"], snapshot["review_roles"], snapshot["done"]), (1, 1, 0))
+        self.analyze.assert_not_called()
+
     def test_late_start_restart_and_repeat(self):
         self.assertEqual(daily.step("collect", self.now.replace(hour=9))["reason"], "early")
         self.search.assert_not_called()
