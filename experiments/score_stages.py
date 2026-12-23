@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from statistics import mean
 
 from experiments.stage_comparison import ROOT, app, base, shared_inputs
-from src import score_baseline as score
+from experiments import score_baseline as score
 
 
 def source_numbers(profiles):

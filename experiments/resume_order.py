@@ -1,6 +1,6 @@
 """Run with python -m experiments.resume_order from the repository root."""
 from experiments.profile_controls import CASES, TASK
-from src import baseline_a as base
+from experiments import baseline_a as base
 
 ROOT = base.DATA / "experiments/resume_order"
 OLD = base.DATA / "experiments/single_pass"

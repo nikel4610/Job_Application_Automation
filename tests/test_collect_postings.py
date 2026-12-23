@@ -92,3 +92,14 @@ class CollectorTests(unittest.TestCase):
         path.write_text(page.format(text).replace("채용시 마감", "마감된 공고"), encoding="utf8")
         with self.assertRaisesRegex(ValueError, "closed"):
             sources.saramin_html(path)
+
+    def test_ambiguous_work_types(self):
+        for detail in ("고용형태 : 정규직 전환 가능", "고용형태 : 비정규직", "직무별 고용형태 : 정규직",
+                       "담당업무\n개발\n고용형태 : 정규직\n담당업무\n영업\n고용형태 : 계약직"):
+            self.assertFalse(sources.regular_evidence(detail))
+
+    def test_role_specific_employment(self):
+        text = "개발자 : 정규직\n운영자 : 계약직"
+        self.assertEqual(sources.regular_evidence(text, "개발자"), "개발자 : 정규직")
+        self.assertFalse(sources.regular_evidence(text, "운영자"))
+        self.assertFalse(sources.regular_evidence(text, "개발자 및 운영자"))

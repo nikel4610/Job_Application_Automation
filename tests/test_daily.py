@@ -204,3 +204,54 @@ class DailyTests(unittest.TestCase):
         queue = json.loads((self.root / "daily/2026-12-22.json").read_text(encoding="utf8"))["queue"]
         self.assertEqual([r["status"] for r in queue], ["done", "pending"])
         self.analyze.assert_called_once()
+
+    def test_progress_counts_and_no_retry_on_invalid_source(self):
+        self.add("1")
+        self.add("2")
+        self.run_step("collect")
+        self.analyze.side_effect = HTTPException(502, "source:empty")
+        self.assertEqual(self.run_step("next"), "next")
+        state = daily.snapshot(self.root, "2026-12-22")
+        self.assertEqual((state["failed"], state["remaining"], state["percent"]), (1, 1, 50))
+        self.analyze.side_effect = None
+        self.assertEqual(self.run_step("next"), "finish")
+        self.run_step("finish")
+        state = daily.snapshot(self.root, "2026-12-22")
+        self.assertEqual((state["stage"], state["done"], state["percent"]), ("completed", 1, 100))
+        self.assertEqual(self.analyze.call_count, 2)
+
+    def test_mixed_fetches_before_deciding_and_preserves_evidence(self):
+        from src.collection import site_search
+        import http.client
+        import json
+        self.search.return_value["items"] = [
+            dict(id=str(n), status="needs_body", career="신입 · 정규직 외") for n in (1, 2, 3)]
+        self.run_step("collect")
+        def page(n, place, employment):
+            return f"""<title>[가상] 개발자 - 사람인</title>
+            <div class="jv_summary">근무지역<b>{place}</b></div>
+            <div class="jv_detail"><div class="user_content jobsViewDetail_{n}">
+            <p>담당업무</p><p>데이터 수집과 검증, 서버 개발 및 장애 처리와 배포 자동화를 담당합니다.</p>
+            <p>고용형태 : {employment}</p><p>지원자격은 경력 무관입니다.</p></div></div>
+            <div class="jv_howto">채용시 마감 지원방법 지원서 제출</div>""".encode()
+        pages = [http.client.RemoteDisconnected(), page(1, "서울", "계약직(정규직 전환 가능), 정규직"),
+                 page(2, "서울", "계약직(정규직 전환 가능)"), page(3, "제주", "정규직, 계약직")]
+        with patch.object(site_search, "read_page", side_effect=pages) as fetch, patch.object(site_search.time, "sleep"):
+            self.assertEqual(self.run_step("next"), "next")
+            self.assertEqual(self.run_step("next"), "finish")
+            self.assertEqual(fetch.call_count, 4)
+        queue = json.loads((self.root / "daily/2026-12-22.json").read_text(encoding="utf8"))["queue"]
+        self.assertEqual([r["status"] for r in queue], ["done", "review_employment", "excluded"])
+        self.assertIn("정규직", queue[0]["regular_evidence"])
+        self.assertTrue(all((self.root / r["source"]).exists() for r in queue))
+        self.analyze.assert_called_once()
+
+    def test_model_starts_late_without_recollecting(self):
+        self.add("1")
+        self.run_step("collect")
+        daily.check_model.side_effect = [HTTPException(503, "model_unavailable"), None]
+        with patch.object(daily.time, "sleep") as sleep:
+            self.assertEqual(self.run_step("next"), "finish")
+        sleep.assert_called_once_with(15)
+        self.search.assert_called_once()
+        self.analyze.assert_called_once()

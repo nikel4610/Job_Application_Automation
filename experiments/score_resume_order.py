@@ -3,7 +3,7 @@ import json
 from collections import Counter
 
 from experiments.resume_order import CASES, OLD, ROOT, api_case, base, prepare
-from src.score_baseline import parse
+from experiments.score_baseline import parse
 
 
 def compare(first, second):

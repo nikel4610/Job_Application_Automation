@@ -100,3 +100,42 @@ class Education(unittest.TestCase):
         self.assertEqual(row["final"], "확인 필요")
         self.assertEqual(app.assess({"part": "석사학위"}, "대학교(4년제) 졸업", "충족"), app.UNKNOWN)
         self.assertEqual(app.assess({"part": "대졸(4년) 이상"}, "고등학교 졸업", "충족"), app.UNKNOWN)
+
+
+class ConditionRecoveryTests(unittest.TestCase):
+    def test_duplicate_and_compound(self):
+        from src.analysis.conditions import split_conditions
+        lines = ["주요업무", "- 서버 개발", "- 학사 이상 (석사 우대)"]
+        duty = dict(line=2, parts=[lines[1]])
+        degree = dict(line=3, parts=[lines[2]])
+        posting = dict(duties=[duty, duty], additional=[duty], required=[degree],
+                       preferred=[dict(line=3, parts=["석사 우대"])])
+        tasks = split_conditions(posting, lines)
+        self.assertEqual(len(tasks), 3)
+        self.assertEqual(tasks["L2_1"]["group"], "duties")
+        self.assertEqual(tasks["L3_1"]["part"], "- 학사 이상")
+        self.assertEqual(tasks["L3_2"]["part"], "석사 우대")
+        self.assertEqual(tasks["L3_2"]["quote"], lines[2])
+
+    def test_recover_headings_without_greeting(self):
+        from src.analysis.conditions import recover_sections
+        lines = ["주요업무", "[핵심 업무]", ". 시스템 설계", "안녕하세요", "- 회사 소개",
+                 "주요요건", "- 대졸 이상", "- 경력 무관", "- 관련 경험 우대", "근무조건", "- 급여"]
+        posting = dict(required=[], preferred=[], duties=[])
+        recover_sections(posting, lines)
+        self.assertEqual({g: [row["line"] for row in rows] for g, rows in posting.items()},
+                         {"duties": [3], "required": [7], "preferred": [9]})
+
+    def test_nested_preference_keeps_mandatory_subject(self):
+        from src.analysis.conditions import split_conditions
+        lines = ["관련 학과 (인공지능(AI)학과 우대)"]
+        row = dict(line=1, parts=lines)
+        result = split_conditions(dict(required=[row], preferred=[row], additional=[], duties=[]), lines)
+        self.assertEqual(result["L1_1"]["part"], "관련 학과")
+        self.assertEqual(result["L1_2"]["part"], "인공지능(AI)학과 우대")
+
+    def test_empty_extraction_recovers_duties_only(self):
+        from src.analysis.conditions import duty_bullets
+        lines = ["📋 주요업무", "• 제품 검수", "• 개발팀 소속", "자격요건", "• 신입"]
+        self.assertEqual(duty_bullets(lines), [{"line": 2, "parts": [lines[1]]}])
+        self.assertFalse(duty_bullets(lines[3:]))

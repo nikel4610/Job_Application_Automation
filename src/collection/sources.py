@@ -80,7 +80,43 @@ def normalize(row):
     )
 
 
-def saramin_html(path):
+def regular_evidence(detail, role=""):
+    """Only accept a direct option in a single role's description."""
+    # A role-specific label takes precedence over the posting-wide summary.
+    labels = []
+    for line in detail.splitlines():
+        match = re.fullmatch(r"(?:[•ㆍ*-]\s*)?(.{2,60}?)\s*[:：|]\s*((?:정규직|계약직|인턴|파견직|프리랜서).*)", line)
+        if match and not re.search(r"(?:고용|근무)\s*형태$", match[1]):
+            labels.append((match[1], match[2], line))
+    if labels:
+        direct = [line for name, options, line in labels
+                  if name == role and options == "정규직"]
+        return direct[0] if len(labels) == len({name for name, _, _ in labels}) and len(direct) == 1 else ""
+    headings = [re.sub("[^가-힣]", "", line) for line in detail.splitlines()]
+    if any(headings.count(h) > 1 for h in ("주요업무", "담당업무", "모집분야")) or re.search(
+        r"각\s*부문|부문별|직무별|직종별|직무에 따라|채용분야별|직군별", detail
+    ):
+        return ""
+    evidence = []
+    for line in detail.splitlines():
+        value = re.match(r"^(?:[•ㆍ*-]\s*)?(?:고용|근무)\s*형태\s*[:：]?\s*(.*)", line)
+        if value:
+            options = value[1]
+            if re.search(r"불가|제외|아님|전환형|미채용", options):
+                return ""
+            if re.search(r"평가.*전환|전환.*평가", options) and not options.endswith(", 정규직"):
+                return ""
+            if not re.search(r"(?:^|[,·/]\s*)정규직(?=$|[,·/ (])(?!\s*[(]?\s*전환)", options):
+                return ""
+            evidence.append(line)
+        elif line == "정규직" or re.search(r"이번 채용은 .+정규직 채용입니다", line):
+            evidence.append(line)
+    if evidence:
+        return evidence[0]
+    return ""
+
+
+def saramin_html(path, *, mixed=False):
     soup = BeautifulSoup(path.read_text(encoding="utf-8-sig"), "html.parser")
     body = soup.select_one(".jv_detail .user_content")
     summary = soup.select_one(".jv_summary")
@@ -113,6 +149,11 @@ def saramin_html(path):
         tag.insert_before("\n")
         tag.insert_after("\n")
     detail = clean(body.get_text())
+    if len(detail) < 60:
+        for img in body.select("img[alt]"):
+            alt = clean(img["alt"])
+            if len(alt) >= 60 and re.search("담당업무|주요업무", alt) and re.search("자격|요건|우대", alt):
+                detail += "\n" + re.sub(r"\s+/\s+", "\n", alt)
     if (
         not re.search(r"업무|자격|담당|모집|지원요건|채용분야|Responsibilities", detail, re.I)
         or len(detail) < 60
@@ -133,6 +174,8 @@ def saramin_html(path):
             raise ValueError("id_mismatch")
         url, stamp = meta["url"], meta.get("collected_at", stamp)
     row = normalize(dict(url=url, text=text, collected_at=stamp))
+    if mixed or re.search(r"근무형태\n정규직\s*[,·/]", "\n".join(lines[:10])):
+        row["regular_evidence"] = regular_evidence(detail, role)
     row["images_to_review"] = len(body.select("img"))
     return row
 

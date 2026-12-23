@@ -28,6 +28,16 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["detail"], detail)
         return response.json()
 
+    async def test_progress_is_read_only_and_reports_live_stage(self):
+        response = await self.client.get("/daily/progress")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["stage"], "not_started")
+        with patch("src.daily.current_stage", "search"):
+            response = await self.client.get("/daily/progress")
+        self.assertEqual(response.json()["stage"], "search")
+        self.assertEqual(response.json()["total"], 0)
+        self.assertFalse(list(self.root.iterdir()))
+
     async def test_empty_and_invalid(self):
         self.data["text"] = "  "
         await self.post(422, "empty_body")

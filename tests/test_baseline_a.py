@@ -4,8 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from src import baseline_a as run
-from src import score_baseline as scoring
+from experiments import baseline_a as run
+from experiments import score_baseline as scoring
 
 
 class SingleCallTests(unittest.TestCase):

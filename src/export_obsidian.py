@@ -10,10 +10,11 @@ from datetime import date, datetime
 from pathlib import Path
 
 from src import job_store
+from src.daily_report import ISSUE_STATUSES
 
 LABELS = {"automation": "AI 업무 자동화 및 시스템 운영", "data_engineer": "데이터 엔지니어"}
 STATUS = {
-    "pending": "분석 대기", "done": "분석 완료", "review_employment": "경력 조건 확인",
+    "pending": "분석 대기", "done": "분석 완료", "review_employment": "고용형태 확인",
     "failed": "분석 실패", "detail_error": "본문 확인 필요", "excluded": "제외",
     "unchanged": "변경 없음", "known": "기존 공고", "needs_body": "본문 미수집", "closed": "마감",
 }
@@ -81,7 +82,7 @@ def snapshot(root, day, results, state, db):
         body = root / "collected" / "saramin" / (number + ".json")
         original = f"[정제본]({body.resolve().as_uri()})" if body.exists() else "—"
         table.append(f"| {link} | {role} | {clean(info.get('location'))} | {clean(info.get('career'))} | {deadline} | {label} | {original} |")
-        if status in ("review_employment", "detail_error", "failed"):
+        if status in ISSUE_STATUSES:
             issues.append(f"- {link} · {role} · {label}")
         if status != "done":
             continue

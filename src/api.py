@@ -64,9 +64,15 @@ def analyze(posting: Posting):
     try:
         path = engine.analyze(job, profiles, folder, mapping, profile_info=info)
     except TimeoutError as exc:
-        raise HTTPException(504, "model_timeout") from exc
+        raise HTTPException(504, getattr(exc, "stage", "model") + "_timeout") from exc
     except (ConnectionError, HTTPError, RuntimeError, ValueError, KeyError, IndexError) as exc:
-        raise HTTPException(502, "model_error") from exc
+        stage = getattr(exc, "stage", None)
+        reason = "model_error"
+        if stage:
+            cause = {"No assessable conditions": "empty", "Invalid source reference": "reference",
+                     "Incomplete or unexpected model response": "incomplete"}.get(str(exc), type(exc).__name__)
+            reason = f"{stage}:{cause}"
+        raise HTTPException(502, reason) from exc
 
     # A user may have applied or refreshed the posting while Ollama was running.
     with job_store.database(engine.DATA) as db:

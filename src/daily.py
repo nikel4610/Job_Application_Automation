@@ -1,20 +1,23 @@
 """Single-worker daily queue. n8n receives counters only, never resume excerpts."""
 
-import json
 import http.client
+import json
 import subprocess
 import threading
-from datetime import datetime
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException
 
 from src import analyze_posting as engine, job_store
 from src.collection.site_search import discover, fetch_details
+from src.daily_report import snapshot, write_report
 
 router = APIRouter()
 lock = threading.Lock()
+current_stage = None
 
 
 def save(path, obj):
@@ -75,19 +78,26 @@ def prepare(root, row):
         if item and job_store.blocked(item, job_store.now()):
             row["status"] = "excluded"
             return
-    if item and not row.get("refresh"):
+    verify_employment = row["career"].endswith("정규직 외") and not row.get("regular_evidence")
+    if item and not row.get("refresh") and not verify_employment:
         return
     detail = dict(row, platform="saramin", status="needs_body")
     fetch_details([detail], 1, root)
+    for field in ("source", "regular_evidence"):
+        if field in detail:
+            row[field] = detail[field]
     if detail["status"] == "detail_error" and detail.get("reason", "").startswith(("HTTP Error 403", "HTTP Error 429")):
         raise HTTPException(503, "detail_access_limited")
-    if detail["status"] in ("detail_error", "closed", "review_employment"):
+    if detail["status"] in ("detail_error", "closed", "excluded", "review_employment"):
         row.update(status=detail["status"], reason=detail.get("reason", "")[:120])
     elif row.pop("refresh", False) and detail["status"] in ("duplicate", "stale"):
         row["status"] = "unchanged"
 
 
 def process(root, row, following=None):
+    global current_stage
+    if lock.locked():
+        current_stage = "detail"
     prepare(root, row)
     if row["status"] != "pending":
         return
@@ -104,6 +114,8 @@ def process(root, row, following=None):
     # One network worker, one model call. Wait for both before committing queue state.
     with ThreadPoolExecutor(max_workers=1) as pool:
         upcoming = pool.submit(prepare, root, following) if following else None
+        if lock.locked():
+            current_stage = "analysis"
         analyze_one(row, json.loads(item["source"]))
         if upcoming:
             upcoming.result()
@@ -115,12 +127,15 @@ def analyze_one(row, source):
     try:
         analyze(Posting(**source))
         row["status"] = "done"
+        row.pop("reason", None)
     except HTTPException as exc:
         if exc.status_code == 409:
             row["status"] = "excluded"
         elif exc.status_code in (502, 504):
             row["attempts"] = row.get("attempts", 0) + 1
-            row["status"] = "failed" if row["attempts"] >= 2 else "pending"
+            retry = (exc.status_code == 504 or exc.detail == "model_error"
+                     or str(exc.detail).endswith(("ConnectionError", "RemoteDisconnected", "ConnectionResetError")))
+            row["status"] = "pending" if retry and row["attempts"] < 2 else "failed"
             row["reason"] = exc.detail
         else:
             raise
@@ -135,24 +150,15 @@ def notify(path, count, failures):
     )
 
 
+@router.get("/daily/progress")
+def progress():
+    return snapshot(engine.DATA, datetime.now(job_store.KST).date().isoformat(), current_stage)
+
+
 def finish(root, day, state):
-    targets = {(r["id"], r["version"]) for r in state["queue"] if r["status"] == "done"}
-    issues = [r for r in state["queue"] if r["status"] in ("failed", "detail_error", "review_employment")]
-    with job_store.database(root) as db:
-        rows = [j for j in job_store.listing(db, recommendations=True)
-                if j["platform"] == "saramin" and (j["id"], j["version"]) in targets]
-    path = root / "daily" / (day + ".txt")
-    lines = [f"{day} 채용공고 추천", f"대상 {len(state['queue'])}건 · 분석 완료 {len(targets)}건 · 추천 {len(rows)}건 · 확인 필요 {len(issues)}건"]
-    for job in rows:
-        lines.extend(["", f"{job['company']} | {job['role']}", f"{job['decision']} · {job['resume']}",
-                      f"마감 {job['deadline'] or '원문 확인'}", job["url"]])
-    if issues:
-        lines.append("\n직접 확인할 공고")
-        for row in issues:
-            lines.append(f"{row['status']} https://www.saramin.co.kr/zf_user/jobs/view?rec_idx={row['id']}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
-    notify(path, len(rows), len(issues))
-    state.update(completed=job_store.now(), recommendations=len(rows), issues=len(issues))
+    path, recommended, issues = write_report(root, day, state)
+    notify(path, recommended, issues)
+    state.update(completed=job_store.now(), recommendations=recommended, issues=issues)
 
 
 def check_model():
@@ -187,7 +193,14 @@ def step(action, now):
     queue = state["queue"]
     pending = next((r for r in queue if r["status"] == "pending"), None)
     if pending and action == "next":
-        check_model()
+        for attempt in range(5):
+            try:
+                check_model()
+                break
+            except HTTPException as exc:
+                if exc.detail != "model_unavailable" or attempt == 4:
+                    raise
+                time.sleep(15)
         following = next((r for r in queue if r is not pending and r["status"] == "pending"), None)
         try:
             process(root, pending, following)
@@ -203,11 +216,18 @@ def step(action, now):
 
 @router.post("/daily/{action}")
 def daily(action: str, x_workflow: str = Header()):
+    global current_stage
     if action not in ("collect", "next", "finish") or x_workflow != "daily":
         raise HTTPException(400, "invalid_action")
     if not lock.acquire(blocking=False):
         return {"next": "stop", "reason": "busy"}
     try:
+        current_stage = {"collect": "search", "next": "checking", "finish": "finishing"}[action]
         return step(action, datetime.now(job_store.KST))
     finally:
+        current_stage = None
         lock.release()
+
+
+if __name__ == "__main__":
+    print(json.dumps(progress(), ensure_ascii=False, indent=2))

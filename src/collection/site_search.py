@@ -228,22 +228,35 @@ def fetch_details(items, limit, data):
         if item["platform"] != "saramin" or item["status"] != "needs_body":
             continue
         number = item["id"]
-        if item["career"].endswith(" 외"):
-            item["status"] = "review_employment"
-            continue
         url = "https://www.saramin.co.kr/zf_user/jobs/view?rec_idx=" + number
         limit -= 1
         time.sleep(1.5)
         try:
-            html = read_page(url)
+            try:
+                html = read_page(url)
+            except (http.client.RemoteDisconnected, TimeoutError):
+                time.sleep(3)
+                html = read_page(url)
             if b"jobsViewDetail_" not in html:
                 raise ValueError("missing_body")
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / (number + ".html")
             path.write_bytes(html)
-            row = saramin_html(path)
+            item["source"] = str(path.relative_to(data))
+            row = saramin_html(path, mixed=item["career"].endswith("정규직 외"))
+            if "regular_evidence" in row:
+                if not row["regular_evidence"]:
+                    item.update(status="review_employment", reason="regular_role_unconfirmed")
+                    continue
+                item["regular_evidence"] = row.pop("regular_evidence")
+            location = re.search(r"^근무지역\n(.+)$", row["text"], re.M)
+            if location and "서울" not in location[1] and re.match(
+                r"경기|인천|제주|부산|대전|대구|광주|울산|세종|강원|충[남북]|전[남북]|경[남북]", location[1]
+            ):
+                item.update(status="excluded", reason="outside_seoul")
+                continue
             item["status"], item["possible_reposts"] = store(row, data / "collected")
-            item.update(source=str(path.relative_to(data)), images_to_review=row["images_to_review"])
+            item["images_to_review"] = row["images_to_review"]
         except ClosedPosting as exc:
             record_closure(data / "collected", exc.number)
             item["status"] = "closed"

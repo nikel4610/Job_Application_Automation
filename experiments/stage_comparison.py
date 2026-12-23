@@ -4,7 +4,7 @@ import json
 from unittest.mock import patch
 
 from src import analyze_posting as app
-from src import baseline_a as base
+from experiments import baseline_a as base
 
 ROOT = base.DATA / "experiments/stage_comparison"
 

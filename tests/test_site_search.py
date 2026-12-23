@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from src import analyze_posting
 from src.collection import site_search as search
 
 CONFIG = dict(
@@ -141,8 +140,3 @@ class SearchTests(unittest.TestCase):
         report = search.discover(CONFIG, ["jobkorea", "wanted"], 0, self.data)
         self.assertEqual([r["status"] for r in report["searches"]], ["error", "ok"])
         self.assertEqual(report["items"][0]["status"], "needs_body")
-
-    def test_empty_extraction_recovers_duties_only(self):
-        lines = ["📋 주요업무", "• 제품 검수", "• 개발팀 소속", "자격요건", "• 신입"]
-        self.assertEqual(analyze_posting.duty_bullets(lines), [{"line": 2, "parts": [lines[1]]}])
-        self.assertFalse(analyze_posting.duty_bullets(lines[3:]))

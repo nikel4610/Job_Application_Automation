@@ -20,9 +20,9 @@ from src.analysis.conditions import (
     assess,
     check_sections,
     contains_term,
-    duty_bullets,
     grounded_refs,
     lookup,
+    recover_sections,
     requirement,
     split_conditions,
     submission_review,
@@ -224,15 +224,17 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
         "education_checks": education,
         "documents": documents["explicit"],
     }
-    for group in (*GROUPS, "duties"):
-        result[group] = [
-            {
-                "line": row["line"],
-                "parts": [t["part"] for t in tasks.values() if t["line"] == row["line"]],
-            }
-            for row in posting[group]
-        ]
     result["decision"] = policy.application_opinion(review["decision"], tasks, tenure, queue)
+    # Repeated headings within a single template are common. Count full sections.
+    headings = [re.sub("[^가-힣]", "", line) for line in lines]
+    sections = "".join("D" if h in ("담당업무", "주요업무") else "Q"
+                       if h in ("자격요건", "지원자격") else "" for h in headings)
+    if result["decision"] in ("지원", "검토 후 지원") and (
+        re.search(r"각\s*부문|부문별|직무별", lines[1] if len(lines) > 1 else "")
+        or sections.count("DQ") > 1
+    ):
+        result["decision"] = "보류"
+        result["checks"].append("여러 모집 직무의 조건이 섞였는지 원문 확인")
     # Unverified free text stays in raw_review. Display source excerpts instead.
     result["reason"] = version_reason(review["recommendation"], versions)
     for task in tasks.values():
@@ -276,23 +278,39 @@ def analyze(job, profiles, folder, experience_map=None, *, profile_info=None):
         return value
 
     start = time.perf_counter()
-    posting = call("extract", {"posting": dict(enumerate(lines, 1))}, EXTRACT)
-    field_lines = {field: posting[field] for field in ("company", "role", "deadline")}
-    raw_extraction = dict(posting)
-    posting = dict(posting)
-    if not any(posting[group] for group in (*GROUPS, "duties")):
-        posting["duties"] = duty_bullets(lines)
-    for field, n in field_lines.items():
-        posting[field] = UNKNOWN if type(n) is int and n == 0 else lookup(lines, n)
-    tasks = split_conditions(posting, lines)
-    documents = submission_review(lines, posting["documents"])
-    selected = match_evidence(call, tasks, entries)
-    review = review_matches(call, posting, tasks, selected, versions, documents)
-    elapsed = round(time.perf_counter() - start, 3)
-    validate_review(review, tasks, selected, entries)
-    result, evidence = build_prediction(
-        posting, lines, tasks, entries, selected, documents, review, versions
-    )
+    stage = "extract"
+    try:
+        posting = call("extract", {"posting": dict(enumerate(lines, 1))}, EXTRACT)
+        stage = "source"
+        field_lines = {field: posting[field] for field in ("company", "role", "deadline")}
+        raw_extraction = dict(posting)
+        posting = dict(posting)
+        fallback = not any(posting[group] for group in (*GROUPS, "duties"))
+        if fallback:
+            posting.update({group: [] for group in GROUPS})
+            recover_sections(posting, lines)
+        for field, n in field_lines.items():
+            posting[field] = UNKNOWN if type(n) is int and n == 0 else lookup(lines, n)
+        tasks = split_conditions(posting, lines)
+        grouped = {group: {} for group in (*GROUPS, "duties")}
+        for task in tasks.values():
+            grouped[task["group"]].setdefault(task["line"], []).append(task["part"])
+        for group, rows in grouped.items():
+            posting[group] = [{"line": n, "parts": parts} for n, parts in rows.items()]
+        documents = submission_review(lines, posting["documents"])
+        stage = "match"
+        selected = match_evidence(call, tasks, entries)
+        stage = "review"
+        review = review_matches(call, posting, tasks, selected, versions, documents)
+        elapsed = round(time.perf_counter() - start, 3)
+        stage = "validate"
+        validate_review(review, tasks, selected, entries)
+        result, evidence = build_prediction(
+            posting, lines, tasks, entries, selected, documents, review, versions
+        )
+    except (ValueError, KeyError, IndexError, RuntimeError, ConnectionError, TimeoutError) as exc:
+        exc.stage = stage
+        raise
     comparison = compare_reference(job, result, posting)
     inputs = json.dumps([profiles, experience_map], ensure_ascii=False, separators=(",", ":"))
     profile = {
@@ -313,8 +331,8 @@ def analyze(job, profiles, folder, experience_map=None, *, profile_info=None):
         "comparison": comparison,
         "review_status": "근거 적합성 검토 필요",
     }
-    if raw_extraction["duties"] != posting["duties"]:
-        report["extraction_fallback"] = "주요업무 글머리표 복원 · 자격요건 직접 확인 필요"
+    if fallback:
+        report["extraction_fallback"] = "업무·요건 글머리표 복원 · 자격요건 직접 확인 필요"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
     tmp = path.with_suffix(".tmp")

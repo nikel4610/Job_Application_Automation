@@ -219,7 +219,9 @@ def duty_bullets(lines):
     for n, line in enumerate(lines, 1):
         if re.sub("[^가-힣]", "", line) in ("주요업무", "담당업무"):
             active = True
-        elif active and re.match(r"^\s*[-•ㆍ*]\s*\S", line):
+        elif active and line.strip() in ("[핵심 업무]", "[업무 내용]", "[역량과 희망에 따라 확장 가능]"):
+            continue
+        elif active and re.match(r"^\s*(?:[-•ㆍ*]|\.\s)\s*\S", line):
             if not re.search(r"소속|배치 예정", line):
                 rows.append({"line": n, "parts": [line]})
         elif line.strip():
@@ -227,33 +229,76 @@ def duty_bullets(lines):
     return rows
 
 
-def split_conditions(posting, lines):
-    seen = set()
-    tasks = {}
+def recover_sections(posting, lines):
+    posting["duties"] = duty_bullets(lines)
+    group = None
+    for n, line in enumerate(lines, 1):
+        heading = re.sub("[^가-힣]", "", line)
+        if heading in ("자격요건", "지원자격", "필수요건", "주요요건"):
+            group = "required"
+        elif heading in ("우대사항", "우대요건"):
+            group = "preferred"
+        elif group and re.match(r"^\s*(?:[-•ㆍ*]|\.\s)\s*\S", line):
+            if re.search(r"(?:경력|학력)\s*무관", line):
+                continue
+            target = "preferred" if "우대" in line else group
+            posting[target].append({"line": n, "parts": [line]})
+        elif line.strip():
+            group = None
+
+
+def unique_conditions(posting, lines):
+    rows = {}
     for group in (*GROUPS, "duties"):
         for row in posting[group]:
             n = row["line"]
-            quote = lookup(lines, n)
-            if n in seen or not row["parts"]:
-                raise ValueError("Duplicate or empty condition")
-            seen.add(n)
-            parts = row["parts"]
-            if any(not p.strip() or p not in quote for p in parts) or terms(quote) - terms(
-                " ".join(parts)
-            ):
-                parts = [quote]
-            if policy.linked_actions(quote) or re.search(
-                r"또는|혹은|중\s*(?:1|한)|필수\).+필수\)", quote
-            ):
-                parts = [quote]
-            elif group == "additional" and ":" in quote and "," in quote:
-                parts = [s.strip() for s in quote.split(":", 1)[1].split(",") if s.strip()]
-            elif group == "duties" and len(parts) == 1 and " 또는 " not in quote:
-                parts = re.split(r"\s+및\s+", parts[0])
-            if len(parts) > 1 and group == "duties" and any(len(terms(p)) < 2 for p in parts):
-                parts = [quote]
-            for i, part in enumerate(parts, 1):
-                tasks[f"L{n}_{i}"] = {"group": group, "line": n, "quote": quote, "part": part}
+            lookup(lines, n)
+            if not row["parts"]:
+                raise ValueError("Empty condition")
+            rows.setdefault(n, {}).setdefault(group, []).extend(row["parts"])
+    for n, groups in rows.items():
+        quote = lookup(lines, n)
+        if len(groups) > 1:
+            mixed = re.fullmatch(r"(.+?)\s*\(((?:[^()]|\([^()]*\))+우대)\)\s*", quote)
+            if mixed and "required" in groups and "preferred" in groups:
+                yield n, "required", [mixed[1].strip()], True
+                yield n, "preferred", [mixed[2]], True
+                continue
+            heading = next((re.sub("[^가-힣]", "", h) for h in reversed(lines[:n-1])
+                            if re.sub("[^가-힣]", "", h) in
+                            ("주요업무", "담당업무", "자격요건", "지원자격", "우대사항", "근무조건")), "")
+            section = {"주요업무": "duties", "담당업무": "duties", "자격요건": "required",
+                       "지원자격": "required", "우대사항": "preferred"}.get(heading)
+            group = "preferred" if "우대" in quote else section if section in groups else "additional"
+        else:
+            group = next(iter(groups))
+        yield n, group, list(dict.fromkeys(groups.get(group, [quote]))), False
+
+
+def split_conditions(posting, lines):
+    tasks = {}
+    for n, group, parts, mixed in unique_conditions(posting, lines):
+        quote = lookup(lines, n)
+        if mixed:
+            i = 1 if group == "required" else 2
+            tasks[f"L{n}_{i}"] = {"group": group, "line": n, "quote": quote, "part": parts[0]}
+            continue
+        if any(not p.strip() or p not in quote for p in parts) or terms(quote) - terms(
+            " ".join(parts)
+        ):
+            parts = [quote]
+        if policy.linked_actions(quote) or re.search(
+            r"또는|혹은|중\s*(?:1|한)|필수\).+필수\)", quote
+        ):
+            parts = [quote]
+        elif group == "additional" and ":" in quote and "," in quote:
+            parts = [s.strip() for s in quote.split(":", 1)[1].split(",") if s.strip()]
+        elif group == "duties" and len(parts) == 1 and " 또는 " not in quote:
+            parts = re.split(r"\s+및\s+", parts[0])
+        if len(parts) > 1 and group == "duties" and any(len(terms(p)) < 2 for p in parts):
+            parts = [quote]
+        for i, part in enumerate(parts, 1):
+            tasks[f"L{n}_{i}"] = {"group": group, "line": n, "quote": quote, "part": part}
     if not tasks:
         raise ValueError("No assessable conditions")
     return tasks
