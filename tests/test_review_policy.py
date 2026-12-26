@@ -14,6 +14,64 @@ def condition(part, group="required", ids=(1, 2)):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_basic_knowledge_is_scoped_to_the_named_skill(self):
+        from src.analysis.conditions import assess
+        for skill, text, expected in [
+            ("Python 기초", "Python 크롤러 개발", "충족"),
+            ("SQL 기초", "MySQL 조회 및 적재", "충족"),
+            ("SQL 기초", "MySQL", "확인 필요"),
+            ("Kubernetes 기초", "Docker 운영", "확인 필요"),
+            ("ABAP 기초", "Python 자동화", "확인 필요"),
+        ]:
+            self.assertEqual(assess(condition(skill), text, "충족"), expected, skill)
+
+    def test_product_outcomes_require_one_project(self):
+        for part, first, second in [
+            ("고객 제품의 기술 결정과 개발·배포·운영을 책임진 경험",
+             "고객 제품 기술 결정 및 개발·배포·운영 참여", "개발 책임"),
+            ("고객 문제를 발견하고 여러 고객용 제품으로 발전시킨 경험",
+             "고객 문제 발견", "여러 고객용 제품으로 발전"),
+            ("AI 에이전트로 제품을 개발하고 품질을 검증한 경험",
+             "AI 에이전트로 제품 개발", "품질 검증"),
+        ]:
+            for project, expected in [("b", "보류"), ("a", "지원")]:
+                task = condition(part)
+                policy.check_context(task, [entry(first, "a"), entry(second, project)])
+                decision = policy.application_opinion("지원", {"t": task, "ok": condition("학사")},
+                                                      [], {policy.REQUIRED: []})
+                self.assertEqual(decision, expected, part)
+                self.assertEqual(task["final"] == "충족", project == "a")
+
+    def test_participation_scope_and_equivalent_experience(self):
+        for part, text, expected in [
+            ("프로젝트 리딩 필수", "프로젝트 참여", False),
+            ("프로젝트 리딩 필수", "프로젝트 총괄", True),
+            ("대규모 서비스 배포 필수", "개인 서비스 배포", False),
+            ("Kubernetes 운영 또는 동등한 실무 경험", "Docker 운영", False),
+            ("Kubernetes 운영 또는 동등한 실무 경험", "OpenShift 운영", True),
+        ]:
+            task = condition(part, ids=[1])
+            policy.check_context(task, [entry(text, "a")])
+            self.assertEqual(task["final"] == "충족", expected, part)
+
+    def test_knowledge_scope(self):
+        for part, text, expected in [
+            ("강화학습 기초", "딥러닝 모델 학습", "확인 필요"),
+            ("REST 기초", "외부 API 호출", "부분 충족"),
+        ]:
+            task = condition(part, ids=[1])
+            policy.review_capabilities({"test": task}, [part], [entry(text, "a")], {})
+            self.assertEqual(task["final"], expected)
+
+    def test_missing_past_work_is_independent_of_wording(self):
+        for part in ("프로젝트 리딩 필수", "대규모 서비스 배포 필수", "Kubernetes 운영 경험이 있는 분",
+                     "Kubernetes 운영 또는 동등한 실무 경험", "Kubernetes 운영 경험 필수"):
+            task = condition(part)
+            task["final"] = "확인 필요"
+            for junior in (True, False):
+                self.assertEqual(policy.application_opinion("지원", {"ok": condition("학사"), "t": task},
+                                 [], {policy.REQUIRED: [part]}, entry_allowed=junior), "보류", part)
+
     def test_after_screening_assignment_is_visible_even_if_not_extracted(self):
         for lines, predicted in [
             (["서류 통과 후 사전과제 제공, 면접 전 제출"], []),
@@ -142,9 +200,9 @@ class ReviewTests(unittest.TestCase):
 
     def test_junior_review_requires_related_evidence(self):
         for part, junior, related, expected in [
-            ("ABAP 개발의 기본 개념 이해", "신입", True, "검토 후 지원"),
-            ("리눅스 기본 명령 사용 가능", "경력 무관", True, "검토 후 지원"),
-            ("AI, MCP, Kubernetes 사용 경험", "신입", True, "검토 후 지원"),
+            ("ABAP 개발의 기본 개념 이해", "신입", True, "보류"),
+            ("리눅스 기본 명령 사용 가능", "경력 무관", True, "보류"),
+            ("AI, MCP, Kubernetes 사용 경험", "신입", True, "보류"),
             ("MCP, Kubernetes 사용 경험", "신입", True, "보류"),
             ("기본 개념과 실무 개발 경험", "신입", True, "보류"),
             ("ABAP 기본 개념 이해", "경력무관(신입 제외)", True, "보류"),

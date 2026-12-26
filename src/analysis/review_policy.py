@@ -174,6 +174,64 @@ def check_named_skills(task, entries):
             task["flags"].append("함께 요구한 기술의 근거 확인")
 
 
+def requirement_kind(part):
+    """Classify the requested evidence, independently of applicant seniority."""
+    if preparation_only(part):
+        return "procedure"
+    if re.search(r"학사|석사|학위|졸업|자격증|\d+\s*년", part):
+        return "credential"
+    if re.search(r"동등|준하는", part):
+        return "equivalent"
+    past = re.search(r"경험|실적|해\s*본|실무|필수", part)
+    if past and re.search(r"리딩|주도|이끈|책임|총괄", part):
+        return "ownership"
+    if past and re.search(r"설계|구축|운영|배포|개발|구현|수행|적용|실무", part):
+        return "delivery"
+    if past and re.search(r"활용|사용", part):
+        return "usage"
+    if re.search(r"기본|기초|지식|이해", part):
+        return "knowledge"
+    return "capability"
+
+
+def work_actions(part):
+    """Require evidence for the requested role or operating scope, not just participation."""
+    if requirement_kind(part) not in ("ownership", "delivery", "equivalent"):
+        return []
+    actions = []
+    if re.search("리딩|주도|이끈|총괄", part):
+        actions.append(("주도", "리딩|주도|이끌|이끈|총괄|팀장"))
+    if re.search(r"대규모.{0,16}배포", part):
+        actions.extend([("규모", r"대규모|대용량|고트래픽"), ("배포", "배포|deploy")])
+    if re.search(r"(?:Kubernetes|K8s|쿠버네티스).{0,15}운영", part, re.I):
+        platform = r"Kubernetes|K8s|쿠버네티스"
+        if re.search("동등|준하는", part):
+            platform += r"|OpenShift|컨테이너\s*오케스트레이션"
+        actions.extend([("운영 환경", platform), ("운영", "운영|유지보수")])
+    return actions
+
+
+def product_actions(part):
+    if not re.search("제품|서비스", part) or re.search("또는|혹은|중 하나", part):
+        return []
+    actions = []
+    for label, pattern in (
+        ("대상", "제품|서비스"),
+        ("고객", "고객|고객사|사용자"),
+        ("기술 결정", r"기술적?\s*(?:의사\s*)?결정|기술\s*선정"),
+        ("개발", "개발|구현"), ("배포", "배포|출시"), ("운영", "운영"),
+        ("책임", r"책임(?!감)|총괄|리딩|주도"),
+        ("고객 문제", r"(?:문제|요구사항|불편).{0,12}(?:발견|파악|정의|발굴)"),
+        ("다수 고객", r"(?:여러|다수|복수)\s*고객"),
+        ("제품화", r"제품화|제품으로\s*발전|서비스로\s*발전|상용화"),
+        ("에이전트", r"AI\s*에이전트|AI\s*agent|코딩\s*에이전트"),
+        ("품질 검증", r"품질.{0,12}(?:검증|검수|평가|테스트)"),
+    ):
+        if re.search(pattern, part, re.I):
+            actions.append((label, pattern))
+    return actions if len(actions) >= 3 and re.search("경험|필수|해 본", part) else []
+
+
 def check_context(task, entries):
     check_named_skills(task, entries)
     projects = grouped_evidence(task, entries)
@@ -187,6 +245,11 @@ def check_context(task, entries):
     actions = linked_actions(task["part"])
     work = tool_work_actions(task["part"]) if task["group"] == "required" else []
     actions.extend(work)
+    if task["group"] == "required":
+        task["requirement_kind"] = requirement_kind(task["part"])
+        product = product_actions(task["part"]) + work_actions(task["part"])
+        if product:
+            actions = list({**dict(actions), **dict(product)}.items())
     task["same_experience_required"] = bool(actions)
     part = task["part"]
     if task["final"] == "충족":
@@ -604,15 +667,16 @@ def review_capabilities(tasks, lines, entries, selected):
             row["capability"] = True
             if row["final"] != "충족":
                 row["flags"].append("수행 역량 확인 · 과거 동일 업무 경력 요구 없음")
-        if "강화학습" in part and "기본" in part and not re.search("또는|중 하나", part) and not any(
+        if re.search(r"강화\s*학습", part) and re.search("기본|기초|이해", part) and not re.search("또는|중 하나", part) and not any(
                 re.search(r"강화\s*학습|reinforcement learning", e["text"], re.I) for e in entries):
             if row["final"] == "충족":
                 row["final"] = "부분 충족" if re.search("머신러닝|딥러닝", part) else "확인 필요"
+            row["missing_knowledge"] = "강화학습"
             row["flags"].append("강화학습 기초 지식 확인")
-        if (re.search(r"REST\s*API", part, re.I) and re.search("활용|사용|호출", part)
+        if (re.search(r"REST(?:ful)?(?:\s*API)?(?![a-z])", part, re.I) and re.search("활용|사용|호출|기초|기본|이해", part)
                 and not re.search("개발|설계|구축|경험|구현|필수", part)):
             cited = [entries[n-1]["text"] for n in row["ids"]]
-            if not any(re.search(r"REST\s*API", text, re.I) for text in cited):
+            if not any(re.search(r"REST(?:ful)?(?:\s*API)?(?![a-z])", text, re.I) for text in cited):
                 related = [i for i, entry in enumerate(entries, 1)
                            if re.search(r"API.{0,25}(조회|호출|요청)", entry["text"], re.I)]
                 if row["final"] == "충족":
@@ -656,10 +720,9 @@ def entry_allowed(lines):
 
 
 def review_entry_requirements(tasks, lines, entries, *, junior=None):
-    """Allow a manual review of junior-level gaps without promoting a grade."""
+    """Identify junior tracks, troubleshooting evidence and training checks."""
     if junior is None:
         junior = entry_allowed(lines)
-    related = []
     for row in tasks.values():
         if junior and row["group"] == "required" and "line" in row:
             n = row["line"]
@@ -674,15 +737,6 @@ def review_entry_requirements(tasks, lines, entries, *, junior=None):
                 r"(?:장애|오류).{0,80}(?:분석|대응|복구|수정)", entries[n-1]["text"])]
             if refs and row.get("experience_ids"):
                 row["troubleshooting_refs"] = refs
-        if row["group"] not in ("required", "duties") or row["final"] != "충족":
-            continue
-        # Generic school and personality matches cannot justify a technical exception.
-        for pattern in (r"\bAPI", r"오류|장애|트러블슈팅", r"자동화", r"데이터\s*처리", r"문서화"):
-            if re.search(pattern, row["part"], re.I) and any(
-                re.search(pattern, entries[n - 1]["text"], re.I) for n in row["ids"]
-            ):
-                related.append(row["line"])
-                break
     for row in tasks.values():
         if row["group"] != "required" or row["final"] == "충족":
             continue
@@ -691,22 +745,6 @@ def review_entry_requirements(tasks, lines, entries, *, junior=None):
             row["training_check"] = True
             row["flags"].append("지원 전 교육 이수 여부 확인")
             continue
-        if not (junior and related and row.get("missing_required_skill")):
-            continue
-        if re.search(r"필수|실무|구축|배포|운영\s*경험|개발\s*경험|프로젝트|\d+\s*년", part):
-            continue
-        if re.search(r"기본|기초|이해|입문|학습 가능", part):
-            reason = "기초 지식·사용 가능 여부 확인"
-        elif re.search(r"사용\s*경험", part) and re.search(r"[,·]", part) and any(
-            re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", entries[n - 1]["text"], re.I)
-            for word in re.findall(r"[A-Za-z][A-Za-z0-9+#]+", part) if word.lower() not in ("or", "and")
-            for n in row["ids"]
-        ):
-            reason = "일부 도구만 근거 있음 · 나머지 사용 경험 확인"
-        else:
-            continue
-        row["related_lines"] = sorted(set(related))
-        row["flags"].append(reason)
 
 
 def entry_review_supported(mandatory, tasks, education, queue):
@@ -733,9 +771,6 @@ def entry_review_supported(mandatory, tasks, education, queue):
         if re.fullmatch(r"고용형태\s*[:：]\s*정규직(?:\s*\(수습[^)]*\))?", part):
             continue
         if row["final"] != "미충족" and (row.get("personal_check") or row.get("capability")):
-            continue
-        if row.get("related_lines"):
-            # Only the separately checked beginner-level exception is eligible.
             continue
         if row["final"] == "충족" and row["ids"]:
             supported.append(row)
@@ -793,7 +828,7 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
             and any(t["group"] == "duties" and t.get("experience_ids") and t["final"] == "충족"
                     for t in tasks.values())
             and not any(t["final"] == "미충족" or t.get("missing_required_domain") or t.get("missing_required_skill")
-                        or t.get("work_gap") or t.get("training_check") for t in mandatory)):
+                        or t.get("missing_knowledge") or t.get("work_gap") or t.get("training_check") for t in mandatory)):
         return "검토 후 지원"
     if model_opinion == "비추천":
         # A career-only route is not itself a rejection of a candidate with work history.
@@ -804,7 +839,7 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
     if model_opinion == "보류" and not entry_allowed:
         return "보류"
     if any(row.get("training_check") or row.get("missing_required_domain")
-           or (row.get("missing_required_skill") and not row.get("related_lines")) for row in mandatory):
+           or row.get("missing_required_skill") or row.get("missing_knowledge") for row in mandatory):
         return "보류"
     scoped = [r for r in tasks.values() if r.get("work_scope") and r["group"] == "duties"]
     if (not entry_allowed and scoped and all(r.get("work_gap") for r in scoped)
@@ -813,11 +848,12 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
         return "보류"
     if any(r.get("work_gap") and r.get("work_scope") for r in mandatory):
         return "보류"
-    # A junior opening can still require prior work on a specific task.
     for row in mandatory:
-        if (row["final"] in ("확인 필요", "유사 경험", "미충족")
-                and re.search(r"(?:이끈|수행한|적용|구축|운영|설계|개발|구현|실무|해\s*본)\s*경험", row["part"])
-                and not re.search(r"또는|준하는|동등|우대|있으면|선호", row["part"])):
+        kind = row.get("requirement_kind") or requirement_kind(row["part"])
+        if row["final"] != "충족" and (
+            kind in ("usage", "delivery", "ownership", "equivalent")
+            or (row.get("same_experience_required") and not row.get("supporting_experiences"))
+        ):
             return "보류"
     if not mandatory or all(row["final"] in ("확인 필요", "유사 경험") for row in mandatory):
         return "보류"

@@ -59,6 +59,13 @@ def contains_term(word, text):
     return word in text
 
 
+def skill_evidence(word, text, part):
+    if word.lower() == "sql" and re.search("기본|기초", part):
+        if re.search(r"MySQL.{0,30}(?:조회|적재)|(?:조회|적재).{0,30}MySQL", text, re.I):
+            return True
+    return contains_term(word, text)
+
+
 def requirement(part):
     text = normalize(part)
     relations = []
@@ -204,7 +211,7 @@ def assess(task, text, level):
         flags.append("대상 업종 또는 직무 확인 필요")
         shared = terms(part) & terms(text) - {"업무", "데이터", "운영", "자동화", "관리", "처리", "분석"}
         return "부분 충족" if shared and level in ("충족", "부분 충족") else UNKNOWN
-    missing = [g for g in rule["tool_groups"] if not any(contains_term(w, text) for w in g)]
+    missing = [g for g in rule["tool_groups"] if not any(skill_evidence(w, text, part) for w in g)]
     if missing:
         flags.append("필수 기술 근거 미확인" if task.get("group", "required") == "required" else "기술 근거 미확인")
         if len(missing) == len(rule["tool_groups"]):

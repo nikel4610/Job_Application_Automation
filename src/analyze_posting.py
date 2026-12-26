@@ -24,6 +24,7 @@ from src.analysis.conditions import (
     assess,
     check_sections,
     contains_term,
+    skill_evidence,
     grounded_refs,
     lookup,
     recover_sections,
@@ -231,7 +232,7 @@ def validate_review(review, tasks, selected, entries):
                 and not {"EXAMPLE", "OR"}.intersection(task["logic"])
                 and not re.search(r"중\s*하나|(?:언어|기술)\s*[:：]|\s등", task["part"])):
             missing = [group for group in task["tool_groups"] if not any(
-                contains_term(word, value) for word in group for value in profile_texts
+                skill_evidence(word, value, task["part"]) for word in group for value in profile_texts
             )]
             if missing:
                 task["missing_required_skill"] = missing

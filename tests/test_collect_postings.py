@@ -93,6 +93,24 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closed"):
             sources.saramin_html(path)
 
+    def test_employment_conflict(self):
+        for role, header, body in [
+            ("계약직 개발자", "정규직", "고용형태: 정규직"),
+            ("개발자", "정규직", "고용형태: 계약직"),
+            ("개발자", "인턴", "고용형태: 정규직"),
+            ("개발자", "정규직", "고용형태: 협의"),
+        ]:
+            self.assertTrue(sources.employment_conflict(role, header, body))
+        self.assertFalse(sources.employment_conflict("개발자", "정규직", "고용형태: 정규직(수습 3개월)"))
+
+    def test_conditional_employment(self):
+        for text in ("계약직 3개월 후 정규직 채용 여부 결정", "계약직 3개월\n평가 후 정규직 전환",
+                     "수습계약 종료 후 정규직 전환 여부 검토", "인턴 종료 후\n정규직 전환 가능",
+                     "계약직 3개월 후 정규직 전환 가능"):
+            self.assertTrue(sources.conversion_notice(text), text)
+        for text in ("정규직 입사 후 수습 3개월", "정규직, 계약직(정규직 전환 가능)"):
+            self.assertFalse(sources.conversion_notice(text))
+
     def test_ambiguous_work_types(self):
         for detail in ("고용형태 : 정규직 전환 가능", "고용형태 : 비정규직", "직무별 고용형태 : 정규직",
                        "담당업무\n개발\n고용형태 : 정규직\n담당업무\n영업\n고용형태 : 계약직"):

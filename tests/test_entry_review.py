@@ -249,12 +249,12 @@ class EntryReviewTests(unittest.TestCase):
         task["part"] = "파트너사 영업 실무"
         self.assertIn("영업", evidence_checks.work_gap(task, []))
 
-    def test_beginner_skill_check_stays_visible(self):
+    def test_unrelated_lines_cannot_waive_missing_skill(self):
         self.tasks.pop("certificate")
         self.tasks["work"] = row("오류 분석", "duties", experience_ids=["ops"])
         self.tasks["skill"] = row("개발 기초 지식", level="확인 필요",
                                     missing_required_skill=[["tool"]], related_lines=[2])
-        self.assertEqual(self.decide(), "검토 후 지원")
+        self.assertEqual(self.decide(), "보류")
         self.assertEqual(self.tasks["skill"]["final"], "확인 필요")
         self.tasks["skill"].pop("related_lines")
         self.assertEqual(self.decide(), "보류")

@@ -82,14 +82,43 @@ def normalize(row):
 
 def conversion_notice(detail):
     """Return a conditional offer even when the search header says permanent."""
+    previous = ""
     for line in detail.splitlines():
-        if not re.search(r"정규직\s*(?:으로(?:의)?\s*)?전환", line):
-            continue
         if re.search(r"정규직\s*(?:\([^)]*\))?\s*[,/·]\s*(?:계약직|인턴)|[,/·]\s*정규직\s*(?:\([^)]*\))?$", line):
+            previous = ""
             continue
-        if re.search(r"(?:수습|계약|인턴|평가|종료|이후|전환\s*(?:형|여부|검토|가능|심사))", line):
-            return line
+        for text in (line, previous + "\n" + line):
+            if (re.search(r"정규직\s*(?:으로(?:의)?\s*)?(?:전환|채용\s*여부|채용\s*(?:검토|심사))", text)
+                    and re.search(r"수습|계약|인턴|평가|종료|이후|전환\s*(?:형|여부|검토|가능|심사)", text)):
+                return text.strip()
+        if line.strip():
+            previous = line
     return ""
+
+
+def employment_type(text):
+    if conversion_notice(text):
+        return "intern_conversion" if "인턴" in text else "conditional"
+    if re.search(r"정규직\s*(?:\([^)]*\))?\s*[,/·]\s*(?:계약직|인턴)|(?:계약직|인턴)\s*(?:\([^)]*\))?\s*[,/·]\s*정규직", text):
+        return "mixed"
+    if re.search(r"계약직|비정규직|인턴|파견직|프리랜서|수습계약", text):
+        return "temporary"
+    if re.search(r"정규직\s*(?:전환|채용\s*여부)|정규직\s*(?:제외|아님)", text):
+        return "unknown"
+    if "정규직" in text:
+        return "probation" if "수습" in text else "direct"
+    return "unknown"
+
+
+def employment_conflict(role, summary, detail):
+    if conversion_notice(detail):
+        return True
+    labels = re.findall(r"(?:고용|근무)\s*형태\s*[:：]?\s*([^\n]+)", detail)
+    for text in [role, summary, *labels]:
+        kind = employment_type(text)
+        if kind in ("temporary", "conditional", "intern_conversion"):
+            return True
+    return any(employment_type(text) == "unknown" for text in labels)
 
 
 def regular_evidence(detail, role=""):
@@ -188,9 +217,10 @@ def saramin_html(path, *, mixed=False):
             raise ValueError("id_mismatch")
         url, stamp = meta["url"], meta.get("collected_at", stamp)
     row = normalize(dict(url=url, text=text, collected_at=stamp))
-    if conversion_notice(detail):
+    summary_type = lines[lines.index("근무형태") + 1] if "근무형태" in lines[:10] else ""
+    if employment_conflict(role, summary_type, detail) or (summary_type and employment_type(summary_type) == "unknown"):
         row["regular_evidence"] = ""
-    elif mixed or re.search(r"근무형태\n정규직\s*[,·/]", "\n".join(lines[:10])):
+    elif mixed or "mixed" in (employment_type(role), employment_type(summary_type)):
         row["regular_evidence"] = regular_evidence(detail, role)
     row["images_to_review"] = len(body.select("img"))
     return row
