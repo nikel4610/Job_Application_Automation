@@ -32,11 +32,14 @@ ALIASES = {
     "텐서플로우": "tensorflow",
     "파이토치": "pytorch",
     "데이터베이스": "db",
+    "리눅스": "linux",
+    "쿠버네티스": "kubernetes",
+    "언리얼 엔진": "unreal engine",
     "자바스크립트": "javascript",
 }
 TECH = re.compile(
     r"(?<![a-z0-9])(?:google apps script|javascript|python|sql|pytorch|tensorflow|"
-    r"java|jax|spark|엑셀|포토샵|ppt|c\+\+|c#|typescript|api|n8n|zapier|make|power bi|웹훅)(?![a-z0-9])",
+    r"mongodb|spring boot|webflux|express\.js|kotlin|uipath|abap|sparql|active directory|ci/cd|iac|kgcp|linux|kubernetes|mcp|react|flutter|tcp/ip|udp|java|jax|pyspark|spark|hadoop|airflow|unreal engine|엑셀|포토샵|ppt|c\+\+|c#|typescript|api|n8n|zapier|make|power bi|웹훅)(?![a-z0-9])",
     re.I,
 )
 
@@ -59,7 +62,7 @@ def contains_term(word, text):
 def requirement(part):
     text = normalize(part)
     relations = []
-    choice = re.search(r"또는|혹은|이나\s|중\s*(?:1|한)\s*(?:개|가지)?\s*이상", text)
+    choice = re.search(r"또는|혹은|\bor\b|이나\s|중\s*(?:1|한)\s*(?:개|가지)?\s*이상", text)
     if choice:
         relations.append("OR")
     if re.search(r"\s및\s|하고\s|필수\).+필수\)|동시에|모두", text):
@@ -85,7 +88,7 @@ def requirement(part):
         tech = list(dict.fromkeys(TECH.findall(clause)))
         if tech:
             groups.extend(
-                [tech] if re.search(r"또는|혹은|이나\s|중\s*(?:1|한)|·", clause) else [[t] for t in tech]
+                [tech] if re.search(r"또는|혹은|\bor\b|이나\s|중\s*(?:1|한)|·", clause) else [[t] for t in tech]
             )
     return {"logic": relations or ["SINGLE"], "tool_groups": groups, "months": bounds}
 
@@ -137,6 +140,12 @@ def assess(task, text, level):
             return UNKNOWN
         if names and not any(name in text for name in names):
             flags.append("동일 자격 확인 필요")
+            return UNKNOWN
+    if level == "충족" and "EXAMPLE" in rule.get("logic", []):
+        # Open examples permit alternatives but do not establish proficiency.
+        examples = TECH.findall(normalize(part.split(" 등", 1)[0]))
+        if len(examples) >= 2 and not any(contains_term(w, text) for w in examples):
+            flags.append("예시 기술 또는 동등한 역량 확인")
             return UNKNOWN
     if level == "충족":
         for concept, pattern in (
@@ -197,7 +206,7 @@ def assess(task, text, level):
         return "부분 충족" if shared and level in ("충족", "부분 충족") else UNKNOWN
     missing = [g for g in rule["tool_groups"] if not any(contains_term(w, text) for w in g)]
     if missing:
-        flags.append("필수 기술 근거 미확인")
+        flags.append("필수 기술 근거 미확인" if task.get("group", "required") == "required" else "기술 근거 미확인")
         if len(missing) == len(rule["tool_groups"]):
             return UNKNOWN
         return "부분 충족" if level == "충족" else level
@@ -213,20 +222,69 @@ def assess(task, text, level):
 
 
 def duty_bullets(lines):
-    """Recover only explicit duty bullets when extraction returned no conditions."""
+    """Recover explicit duty bullets within a marked section."""
     active = False
     rows = []
     for n, line in enumerate(lines, 1):
         if re.sub("[^가-힣]", "", line) in ("주요업무", "담당업무"):
             active = True
-        elif active and line.strip() in ("[핵심 업무]", "[업무 내용]", "[역량과 희망에 따라 확장 가능]"):
+        elif active and re.fullmatch(r"\[(?!.*(?:자격|우대|조건|요건|복지|기술스택))[^\]]+\](?:\s*업무 자동화)?", line.strip()):
             continue
-        elif active and re.match(r"^\s*(?:[-•ㆍ*]|\.\s)\s*\S", line):
+        elif active and re.match(r"^\s*(?:[-•ㆍ*]|ㄴ\s+|\.\s)\s*\S", line):
             if not re.search(r"소속|배치 예정", line):
                 rows.append({"line": n, "parts": [line]})
         elif line.strip():
             active = False
     return rows
+
+
+def restore_explicit_sections(posting, lines):
+    """Keep explicit labels and duty sections even when the model extracted only qualifications."""
+    duties = {r["line"] for r in duty_bullets(lines)}
+    labels = {}
+    stack = False
+    for n, line in enumerate(lines, 1):
+        label = re.match(r"^\s*(필수\s*요건|우대\s*요건|(?:담당|주요)?업\s*무)\s*[:：]\s*\S", line)
+        if label:
+            labels[n] = ("required" if label[1].startswith("필수") else
+                         "preferred" if label[1].startswith("우대") else "duties")
+        elif n > 1 and re.sub("[^가-힣]", "", lines[n-2]) in ("주요업무", "담당업무"):
+            if re.search(r"(?:수행|작성|설계|개발|운영|구축|관리|분석|제작|지원|기획|검수)(?:[ ,.·/]|$)", line) and not re.search(
+                    r"소속|예정|이상|경험자|자격|우대|안녕|^\[", line):
+                duties.add(n)
+        if re.search(r"사내에서 쓰는 기술|^기술\s*스택\s*$", line):
+            stack = True
+        elif stack and re.match(r"^\s*[-•ㆍ]", line):
+            if any(r["line"] == n for r in posting["duties"]):
+                labels[n] = "additional"
+        elif line.strip():
+            stack = False
+    # Flattened table headers can place '우대사항' immediately before the first duty.
+    headers = [re.sub(r"\s", "", line) for line in lines]
+    for row in posting["duties"]:
+        n = row["line"]
+        if not 1 <= n <= len(lines):
+            continue
+        if re.search(r"경력자$|경험보유자$", headers[n-1]) and "경력사항" in headers[max(0, n-10):n-1]:
+            labels.setdefault(n, "required")
+        prior = headers[max(0, n-15):n-1]
+        if "담당업무" in prior:
+            start = len(prior) - 1 - prior[::-1].index("담당업무")
+            columns = prior[start+1:]
+            if ("인원" in columns and "우대사항" in columns[:columns.index("인원")]
+                    and not any(h in ("지원자격", "필수요건", "우대사항", "자격요건")
+                                for h in columns[columns.index("인원")+1:])):
+                duties.add(n)
+    restored = []
+    for n in sorted(duties | labels.keys()):
+        target = labels.get(n, "duties")
+        for group in (*GROUPS, "duties"):
+            if group != target:
+                posting[group] = [row for row in posting[group] if row["line"] != n]
+        if not any(row["line"] == n for row in posting[target]):
+            posting[target].append({"line": n, "parts": [lines[n-1]]})
+            restored.append(n)
+    return restored
 
 
 def recover_sections(posting, lines):
@@ -272,7 +330,49 @@ def unique_conditions(posting, lines):
             group = "preferred" if "우대" in quote else section if section in groups else "additional"
         else:
             group = next(iter(groups))
-        yield n, group, list(dict.fromkeys(groups.get(group, [quote]))), False
+        parts = list(dict.fromkeys(groups.get(group, [quote])))
+        if group == "required" and "필수" not in quote and re.search(
+            r"(?:있으?시면|있으면|분이면)\s*좋(?:아요|습니다)[.!]?\s*$", quote
+        ):
+            group = "preferred"
+        yield n, group, parts, False
+
+
+def work_context(posting, lines):
+    """Keep original line numbers, but interpret continuations in the same bullet."""
+    context = {}
+    bullet = re.compile(r"^\s*[-•ㆍ·*]\s*\S")
+    headings = {"자격요건", "지원자격", "경력사항", "우대사항", "주요업무", "담당업무", "근무조건", "복리후생"}
+    seen = {r["line"] for group in (*GROUPS, "duties") for r in posting[group]}
+    section = ""
+    for n, text in enumerate(lines, 1):
+        key = re.sub("[^가-힣]", "", text)
+        if key in headings:
+            section = key
+            continue
+        if section == "경력사항" and not bullet.match(text):
+            section = ""
+        if section == "경력사항" and n not in seen and re.search(
+                r"경력자|역량|가능자|인력 간$|고객사|프로젝트|요구사항", text):
+            group = "preferred" if "우대" in text else "required"
+            posting[group].append({"line": n, "parts": [text]})
+            seen.add(n)
+        if n not in seen or not bullet.match(text):
+            continue
+        end = n
+        while end < len(lines) and end-n < 3:
+            after = lines[end].strip()
+            if (not after or bullet.match(after) or re.sub("[^가-힣]", "", after) in headings
+                    or re.match(r"^[\[\d※■📋]", after)):
+                break
+            if not (re.search(r"(?:,| 및| 간|을|를|에|라도|위한|대상)$", lines[end-1].strip())
+                    or re.match(r"^(?:통한 |대한 |프로젝트 커뮤니케이션|장비 등)", after)):
+                break
+            end += 1
+        if end > n:
+            for i in range(n, end+1):
+                context[i] = [n, end]
+    return context
 
 
 def split_conditions(posting, lines):
@@ -287,7 +387,9 @@ def split_conditions(posting, lines):
             " ".join(parts)
         ):
             parts = [quote]
-        if policy.linked_actions(quote) or re.search(
+        # Restore full sentences fragmented into individual words.
+        fragmented = len(parts) >= 5 and all(len(p.split()) == 1 for p in parts)
+        if fragmented or policy.linked_actions(quote) or re.search(
             r"또는|혹은|중\s*(?:1|한)|필수\).+필수\)", quote
         ):
             parts = [quote]
@@ -310,20 +412,32 @@ def check_sections(posting, lines):
         "자격요건": "required",
         "지원자격": "required",
         "필수요건": "required",
+        "필요요건": "required",
         "우대요건": "preferred",
         "우대사항": "preferred",
     }
-    covered = {row["line"] for group in GROUPS for row in posting[group]}
+    covered = {row["line"] for group in (*GROUPS, "duties") for row in posting.get(group, [])}
     group, skipped = None, []
     for n, line in enumerate(lines, 1):
         heading = re.sub(r"[^가-힣]", "", line)
         if heading in headings:
             group = headings[heading]
-        elif group and re.match(r"^\s*[-•*]\s+", line):
+        elif group and (re.match(r"^\s*(?:[-•*]|\d{1,2}[.)])\s+", line)
+                        or re.search(r"분입니다[.]?$", line.strip())):
             if re.search(r"(?:경력|학력)\s*무관", line):
                 continue
             if n not in covered:
-                skipped.append({"line": n, "group": group, "quote": line, "final": UNKNOWN})
+                if re.search(
+                    r"경력\s*\(?연수\s*무관|(?:전공|나이/성별|성별)\s*[:：]?\s*(?:성별\s*)?무관\s*$"
+                    r"|처음이어도 괜찮", line
+                ):
+                    continue
+                if group == "required" and re.fullmatch(r".+?\([^()]+우대\)\s*", line):
+                    skipped.append({"line": n, "group": "required", "quote": line, "final": UNKNOWN})
+                target = "preferred" if "우대" in line else group
+                if re.search(r"고용형태\s*[:：]|근무평가를 실시|본채용 여부|근무장소는 상이", line):
+                    target = "notice"
+                skipped.append({"line": n, "group": target, "quote": line, "final": UNKNOWN})
         elif line.strip() and not re.match(r"^\s*<.+>$", line):
             group = None
     return skipped
@@ -349,7 +463,7 @@ def submission_review(lines, predicted):
             required_list = False
         if re.search("제출|포트폴리오|사전인터뷰|첨부", compact):
             candidates.append(n)
-            if re.search("필수제출|제출필수|반드시제출|필수첨부", compact) and not re.search(
+            if re.search("필수제출|제출필수|반드시제출|필수첨부|포트폴리오.{0,24}(?:발표|제출)(?:는|은)?(?:모두)?필수", compact) and not re.search(
                 "아님|아니|없|선택|면제|불필요|제외|경우|해당자|않", compact
             ):
                 explicit.append(n)

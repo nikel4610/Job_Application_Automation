@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from http.client import HTTPException as HTTPError
 import json
 import re
 import sys
@@ -13,8 +14,10 @@ if not __package__:  # Keep direct script execution compatible with module impor
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src import job_store
+from src.collection.sources import conversion_notice
+from src.analysis import evidence_checks
 from src.analysis import review_policy as policy
-from src.analysis.roles import needs_split, split_roles, recommendation_block, restore_role_sections
+from src.analysis.roles import needs_split, split_roles, recommendation_block, restore_role_sections, stack_columns
 from src.analysis.conditions import (
     GROUPS,
     UNKNOWN,
@@ -24,6 +27,8 @@ from src.analysis.conditions import (
     grounded_refs,
     lookup,
     recover_sections,
+    restore_explicit_sections,
+    work_context,
     requirement,
     split_conditions,
     submission_review,
@@ -52,6 +57,42 @@ def catalog(profiles):
         if not any(profiles[role].values()):
             raise ValueError("Missing profile")
     return [{"text": k, "sources": v} for k, v in items.items()], versions
+
+
+def resume_signals(title, duties):
+    patterns = {
+        "data_engineer": (
+            r"(?:DB|데이터베이스)\s*엔지니어|데이터\s*(?:엔지니어|플랫폼)|\bdata\s*(?:engineer(?:ing)?|system)\b",
+            r"(?:데이터|data).{0,25}(?:수집|정제|전처리|적재|표준화|품질|파이프라인|pipeline|ingestion)"
+            r"|(?:DB|데이터베이스).{0,60}(?:패치|마이그레이션|튜닝)|데이터\s*플랫폼.{0,15}(?:설계|구축)|(?:수집|정제|표준화).{0,25}적재|마트를?\s*설계|\b(?:ETL|ELT)\b",
+        ),
+        "automation": (
+            r"AI\s*엔지니어|\bAI\s+Engineer\b|기술\s*지원|시스템\s*운영|인프라|솔루션\s*지원|업무\s*자동화|agent\s*evaluations?|에이전트\s*평가",
+            r"(?:장애|오류).{0,20}(?:대응|분석|처리|진단|복구)|트러블슈팅|기술\s*지원|업무\s*자동화"
+            r"|(?:인프라|시스템|서버|솔루션).{0,16}(?:운영|유지보수|설치|이중화)"
+            r"|(?:agent|에이전트|LLM|AI\s*모델).{0,24}(?:평가|검수)",
+        ),
+    }
+    hits = {role: [n for n, quote in duties.items() if re.search(work, quote, re.I)]
+            for role, (_, work) in patterns.items()}
+    named = [role for role, (name, _) in patterns.items() if re.search(name, title, re.I)]
+    return named, hits
+
+
+def select_resume(title, tasks, versions, model_choice):
+    """Choose emphasis, never infer applicant skills from the job description."""
+    if not all(versions.get(role, {}).get("summary") for role in ROLES):
+        return model_choice, []
+    # Count each duty line once per document, even if split into many tasks.
+    duties = {t["line"]: t["quote"] for t in tasks.values() if t["group"] == "duties"}
+    named, hits = resume_signals(title, duties)
+    if len(named) == 1 and hits[named[0]]:
+        choice = named[0]
+    elif not named and bool(hits["automation"]) != bool(hits["data_engineer"]):
+        choice = "automation" if hits["automation"] else "data_engineer"
+    else:
+        return model_choice, []
+    return choice, sorted(hits[choice])[:2]
 
 
 def version_reason(recommendation, versions):
@@ -138,23 +179,23 @@ def match_evidence(call, tasks, entries):
     return selected
 
 
-def review_matches(call, posting, tasks, selected, versions, documents):
+def review_matches(call, posting, tasks, selected, entry_allowed, documents):
     review_schema = record(
         levels=record(**{key: LEVEL for key in tasks}),
         decision={"enum": ["지원", "보류", "비추천"]},
-        recommendation={"enum": [*ROLES, UNKNOWN]},
         reason={**TEXT, "maxLength": 160},
     )
     compact = {
-        k: {name: t[name] for name in ("part", "logic", "ids", "level")} for k, t in tasks.items()
+        k: {name: t[name] for name in ("group", "part", "logic", "ids", "level")} for k, t in tasks.items()
     }
     review = call(
         "review",
         {
             "role": posting["role"],
             "conditions": compact,
+            "wrapped_lines": {k: t["context"] for k, t in tasks.items() if "context" in t},
             "evidence": {n: e["text"] for n, e in selected.items()},
-            "versions": versions,
+            "entry_allowed": entry_allowed,
             "submission": documents["context"],
         },
         review_schema,
@@ -165,11 +206,12 @@ def review_matches(call, posting, tasks, selected, versions, documents):
 def validate_review(review, tasks, selected, entries):
     if (
         review["levels"].keys() != tasks.keys()
-        or review["recommendation"] not in (*ROLES, UNKNOWN)
+        or review.get("recommendation", UNKNOWN) not in (*ROLES, UNKNOWN)
         or not review["reason"].strip()
         or review["decision"] not in ("지원", "보류", "비추천")
     ):
         raise ValueError("Incomplete review")
+    profile_texts = [entry["text"] for entry in entries]
     for key, task in tasks.items():
         level = review["levels"][key]
         if level not in LEVEL["enum"]:
@@ -178,6 +220,22 @@ def validate_review(review, tasks, selected, entries):
         text = "\n".join(texts)
         task["missing_terms"] = sorted(w for w in terms(task["part"]) if not contains_term(w, text))
         task["final"] = assess(task, text, level)
+        if task["group"] == "required":
+            missing_domain = evidence_checks.missing_domain(
+                task["part"], profile_texts
+            )
+            if missing_domain:
+                task["missing_required_domain"] = missing_domain
+                task["flags"].append(f"이력서에서 {missing_domain} 근거 미확인")
+        if (task["group"] == "required" and task["final"] != "충족"
+                and not {"EXAMPLE", "OR"}.intersection(task["logic"])
+                and not re.search(r"중\s*하나|(?:언어|기술)\s*[:：]|\s등", task["part"])):
+            missing = [group for group in task["tool_groups"] if not any(
+                contains_term(word, value) for word in group for value in profile_texts
+            )]
+            if missing:
+                task["missing_required_skill"] = missing
+                task["flags"].append("이력서에서 필수 기술 근거 미확인")
         if task["final"] == "충족" and re.search("구축|개발|실무|운영|구현", task["part"]):
             sections = {src["section"] for ref in task["ids"] for src in selected[ref]["sources"]}
             if sections <= {"skills", "training", "qualifications"}:
@@ -207,15 +265,16 @@ def validate_review(review, tasks, selected, entries):
         policy.check_context(task, entries)
 
 
-def role_parts(job):
-    lines = job["text"].splitlines()
-    if not needs_split(lines):
-        return []
-    paths = ()
+def source_paths(job):
     number = str(job.get("id", ""))
     if job.get("platform") == "saramin" and number.isdigit():
-        paths = sorted((DATA / "discovery/sources").glob("*/" + number + ".html"), reverse=True)
-    return split_roles(lines, paths)
+        return sorted((DATA / "discovery/sources").glob("*/" + number + ".html"), reverse=True)
+    return ()
+
+
+def role_parts(job):
+    lines = job["text"].splitlines()
+    return split_roles(lines, source_paths(job)) if needs_split(lines) else []
 
 
 def source_issue(lines, parts=None):
@@ -231,13 +290,174 @@ def source_issue(lines, parts=None):
     return None
 
 
-def build_prediction(posting, lines, tasks, entries, selected, documents, review, versions):
+def comparison_profiles(profiles):
+    # Keep common experience once and preserve the section and version of every difference.
+    common, focus = {}, {role: {} for role in ROLES}
+    for section in sorted(set().union(*(profiles[r].keys() for r in ROLES))):
+        values = {role: [t["text"] for t in profiles[role].get(section, [])] for role in ROLES}
+        shared = [text for text in values[ROLES[0]] if text in values[ROLES[1]]]
+        if shared:
+            common[section] = shared
+        for role, texts in values.items():
+            unique = [text for text in texts if text not in shared]
+            if unique:
+                focus[role][section] = unique
+    return {"common": common, "differences": focus}
+
+
+def related_work(line, versions):
+    """Compare concepts in the same sentence, independently of token order and distance."""
+    def has(*patterns):
+        return any(all(re.search(p, clause, re.I) for p in patterns)
+                   for clause in re.split(r"[.!?。;]", line))
+    if has(r"의료기기|의료 영상|의료영상", r"영상 처리|영상 분석", r"연구|검증|개발"):
+        detailed = [r for r in ROLES if any(re.search(r"MRI|CT 영상", text)
+                    and re.search("실험|전처리", text) for text in versions.get(r, {}).get("motivation", []))]
+        if len(detailed) == 1:
+            return detailed[0]
+    if (has("서버|시스템|서비스", "최적화|모니터링|안정화")
+            or has("업무|반복", r"\bAI|자동화|줄이", "해결|분석|개선|설계|자동화")
+            or has("앱|클라우드|AIoT", "동작 검증|검증 시험|품질검증")):
+        return "automation"
+    if has("데이터|DB", "정합성|데이터 연동|데이터 품질|정제|전처리|적재"):
+        return "data_engineer"
+
+
+def grounded_comparison(title, duties, review, answer, versions=None):
+    """Model relevance alone is insufficient. Require an action tied to the version's focus."""
+    named, hits = resume_signals(title, duties)
+    related = {
+        "automation": r"자동화|장애|트러블슈팅|원인 분석|(?:서버|서비스|시스템).{0,16}(?:안정|모니터링|최적화)"
+                      r"|(?:도구|클라우드|에이전트|AI 기능|애플리케이션).{0,24}운영"
+                      r"|(?:업무|반복).{0,16}(?:AI|줄이)|(?:에이전트|AI Agent).{0,20}(?:설계|구현)"
+                      r"|(?:ITSM|티켓).{0,16}처리|SW 설치.{0,8}지원",
+        "data_engineer": r"(?:데이터|DB).{0,20}(?:정확성|정합성|모델링|연동|검수|중복|누락|검증|변환|정규화)"
+                         r"|(?:API|외부).{0,18}데이터 연계|SQL.{0,10}(?:개선|튜닝)",
+    }
+    candidates = {}
+    concepts = {n: related_work(line, versions or {}) for n, line in duties.items()}
+    for role in ROLES:
+        valid = (hits[role] or [n for n in duties if concepts[n] == role]
+                 or [n for n, line in duties.items() if re.search(related[role], line, re.I)])
+        if not valid:
+            continue
+        suggested = [answer[role]["line"], review.get("resume_lines", {}).get(role)]
+        n = next((n for n in suggested if type(n) is int and n in valid), valid[0])
+        candidates[role] = {"line": n, "quote": duties[n]}
+    if len(candidates) == 1:
+        return next(iter(candidates)), candidates
+    if len(named) == 1 and named[0] in candidates:
+        return named[0], candidates
+    if candidates:
+        direct = [r for r in ROLES if answer[r]["fit"] == "직접" and
+                  answer[r]["line"] == candidates[r]["line"]]
+        if len(direct) == 1:
+            return direct[0], candidates
+        if answer["choice"] in candidates and any(answer[r]["fit"] != "없음" for r in ROLES):
+            return answer["choice"], candidates
+    return UNKNOWN, candidates
+
+
+def apply_resume(result, lines, tasks, review, versions, comparison_review=None):
+    """Use only verbatim duty lines for the final resume choice."""
+    duties = {t["line"]: t["quote"] for t in tasks.values()
+              if t["group"] == "duties" and 0 < t["line"] <= len(lines)
+              and lines[t["line"]-1] == t["quote"]}
+    choice, matched = select_resume(result["role"], tasks, versions, review.get("recommendation", UNKNOWN))
+    matched = [n for n in matched if n in duties]
+    comparison = {}
+    for role in ROLES:
+        n = review.get("resume_lines", {}).get(role)
+        if comparison_review:
+            pair = comparison_review[role]
+            n = pair["line"] if pair["fit"] != "없음" else 0
+        if type(n) is int and n in duties:
+            comparison[role] = {"line": n, "quote": duties[n]}
+    result["resume_comparison"] = comparison
+    if comparison_review and not matched:
+        contextual = {t["line"]: t.get("context", t["quote"]) for t in tasks.values()
+                      if t["line"] in duties}
+        choice, comparison = grounded_comparison(result["role"], contextual, review, comparison_review, versions)
+        for item in comparison.values():
+            item["quote"] = duties[item["line"]]
+        result["resume_comparison"] = comparison
+    if not matched and choice in comparison:
+        matched = [comparison[choice]["line"]]
+    result.pop("resume_basis", None)
+    result.pop("resume_basis_note", None)
+    if not matched:
+        choice = UNKNOWN
+        result["resume_basis_note"] = ("저장 본문에서 담당업무를 확인하지 못했습니다." if not duties else
+                                       "두 이력서 중 하나를 선택할 업무 근거가 부족합니다.")
+    if not duties and all(t["line"] in result.get("documents", [])
+                          or re.search(r"포트폴리오.*제출|^(?:정규직|계약직)$", t["quote"])
+                          for t in tasks.values()) and result["decision"] in ("지원", "검토 후 지원"):
+        result["decision"] = "보류"
+        result["hold_reason"] = "제출 안내와 고용형태만으로 지원 적합성 판단 불가"
+    result["recommendation"] = choice
+    result["reason"] = version_reason(choice, versions)
+    if matched:
+        if len(matched) == 1:
+            n = matched[0]
+            if (n+1 in duties and re.search(r"(?:,|을|를| 및)$", duties[n].strip())
+                    and not re.match(r"^\s*(?:[-•ㆍ*]|\d+[.)])", duties[n+1])):
+                matched.append(n+1)
+        result["resume_basis"] = [{"line": n, "quote": duties[n]} for n in matched]
+        result["reason"] += "\n관련 업무 · " + " / ".join(duties[n] for n in matched)
+
+
+def compare_duties(call, result, lines, tasks, review, versions, profiles=None):
+    if not all(versions[r].get("summary") for r in ROLES):
+        return
+    # A shared quote alone cannot distinguish two versions. Preserve explicit rule matches.
+    if result.get("resume_basis") and select_resume(
+            result["role"], tasks, versions, review.get("recommendation", UNKNOWN))[1]:
+        return
+    duties = {t["line"]: t["quote"] for t in tasks.values() if t["group"] == "duties"}
+    if not duties:
+        return
+    supporting = {}
+    for task in tasks.values():
+        text = task.get("context", task["quote"])
+        if task["group"] in GROUPS and re.search(
+                r"수행|구축|커뮤니케이션|일정 관리|요구사항|산출물|업무|프로젝트|실험 설계", text):
+            supporting[task["line"]] = {"text": text, "group": task["group"]}
+    pair = record(line={"enum": sorted(duties)}, fit={"enum": ["직접", "관련", "없음"]})
+    answer = call("compare", {
+        "role": result["role"], "duties": duties,
+        "qualifications_for_context_only": supporting,
+        "wrapped_lines": {t["line"]: t["context"] for t in tasks.values() if "context" in t},
+        "profiles": comparison_profiles(profiles) if profiles else versions,
+    }, record(**{role: pair for role in ROLES}, choice={"enum": [*ROLES, UNKNOWN]}))
+    apply_resume(result, lines, tasks, review, versions, answer)
+    result["compared_sections"] = sorted(set().union(*(profiles[r] for r in ROLES))) if profiles else []
+    if supporting:
+        result["work_requirements"] = [
+            {"line": n, "quote": lines[n-1], "group": supporting[n]["group"]} for n in sorted(supporting)
+        ]
+    return answer
+
+
+def build_prediction(posting, lines, tasks, entries, selected, documents, review, versions, junior):
     skipped = check_sections(posting, lines)
     tenure = policy.seniority(lines, entries)
     education = policy.education_checks(lines, entries)
     for row in education:
         for ref in row["ids"]:
             selected[ref] = lookup(entries, ref)
+    # Use the validated school record if the model cited a work period for a degree.
+    for task in tasks.values():
+        if (task["group"] == "required" and task["final"] == UNKNOWN
+                and re.fullmatch(r"[\s•ㆍ*-]*대학\s*졸업\s*\(2,\s*3년(?:제)?\)\s*이상(?:,\s*졸업\s*예정자\s*지원\s*가능)?",
+                                 task["part"])):
+            refs = [i for i, item in enumerate(entries, 1)
+                    if any(s["section"] == "education" for s in item["sources"])
+                    and policy.degree_result(task["part"], [item["text"]]) == "충족"]
+            if refs:
+                selected.update({i: entries[i-1] for i in refs})
+                task.update(ids=refs, final="충족", flags=["학력 원문 대조"])
+    policy.review_capabilities(tasks, lines, entries, selected)
+    policy.review_entry_requirements(tasks, lines, entries, junior=junior)
     queue = policy.summarize(tasks, skipped, documents, tenure, lines, education)
     result = {
         **posting,
@@ -249,14 +469,40 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
         "education_checks": education,
         "documents": documents["explicit"],
     }
-    result["decision"] = policy.application_opinion(review["decision"], tasks, tenure, queue)
+    result["decision"] = policy.application_opinion(
+        review["decision"], tasks, tenure, queue, education, entry_allowed=junior
+    )
+    if review["decision"] != "지원" and result["decision"] == "검토 후 지원":
+        result["entry_review"] = ("신입 지원 가능 · 필수 요건 근거와 남은 확인 사항을 검토하세요." if junior else
+                                  "동등 역량을 허용하는 공고 · 개발 경험과 제출 요건을 확인하세요.")
+    if review["decision"] == "비추천" and result["decision"] == "보류":
+        result["hold_reason"] = "필수 요건에 연결된 실무 근거와 모델 비추천 의견이 달라 관련 경력 확인 필요"
+    if result["decision"] == "보류" and any(t.get("work_gap") for t in tasks.values()):
+        missing = list(dict.fromkeys(t["work_scope"] for t in tasks.values()
+                                     if t.get("work_scope") and t.get("work_gap")
+                                     and t["group"] in ("duties", "required")))
+        if missing:
+            result["hold_reason"] = "수행 경험 확인 필요 · " + ", ".join(missing)
+    if result["decision"] == "보류" and any(t.get("training_check") for t in tasks.values()):
+        result["hold_reason"] = "지원 전 교육 이수 여부 확인"
     # Unverified free text stays in raw_review. Display source excerpts instead.
-    result["reason"] = version_reason(review["recommendation"], versions)
+    if result["decision"] == "보류" and not any(t["group"] == "required" for t in tasks.values()):
+        if all(any(re.search(field + r"\s*무관", line) for line in lines) for field in ("경력", "학력")):
+            result["hold_reason"] = "경력·학력 무관 · 담당 업무와 이력서의 관련성 확인"
+            result["checks"].append(result["hold_reason"])
+    notice = conversion_notice("\n".join(lines))
+    if notice:
+        result["employment_review"] = notice
+        result["decision"] = "보류"
+        result.pop("entry_review", None)
+        result["hold_reason"] = "고용형태 확인 · " + notice
+        result["checks"].append(result["hold_reason"])
+    apply_resume(result, lines, tasks, review, versions)
     for task in tasks.values():
         if task["review_needed"]:
             for ref in task["candidates"]:
                 selected[ref] = lookup(entries, ref)
-    result["unassessed"] = skipped
+    result["unassessed"] = [row for row in skipped if row["group"] != "notice"]
     evidence = {"conditions": tasks, "references": selected, "submission": documents}
     return result, evidence
 
@@ -311,15 +557,15 @@ def analyze_roles(job, parts, profiles, experience_map, profile_info):
             pred["decision"] = "비추천"
             pred["checks"].append(block)
             pred["exclusion"] = block
-        elif part["linked_duties_only"]:
-            if pred["decision"] != "비추천":
-                pred["decision"] = "보류"
+        elif part["linked_duties_only"] and not policy.fails_minimum(
+                pred.get("tenure_checks", ()), pred.get("education_checks", ())):
+            pred["decision"] = "보류"
             pred["hold_reason"] = "본문에 직무별 자격요건이 없어 상세 링크 확인 필요"
             pred["checks"].append(pred["hold_reason"])
         predictions.append(pred)
         evidence[name] = report["evidence"]
         traces[name] = {k: report[k] for k in (
-            "stages", "raw_extraction", "raw_review", "extraction_fallback", "restored_lines"
+            "stages", "raw_extraction", "raw_review", "raw_comparison", "extraction_fallback", "restored_lines", "other_track"
         ) if k in report}
         traces[name]["text"] = part["text"]
 
@@ -337,7 +583,33 @@ def analyze_roles(job, parts, profiles, experience_map, profile_info):
 
 
 def analyze_single(job, profiles, experience_map, profile_info, part=None):
+    tracks = policy.qualification_tracks(job["text"].splitlines())
+    if not tracks["경력"]:
+        return analyze_track(job, profiles, experience_map, profile_info, part)
+    # Both routes use the same source offsets. Never join qualifications across routes.
+    reports = {}
+    for name, other in (("신입", "경력"), ("경력", "신입")):
+        reports[name] = analyze_track(job, profiles, experience_map, profile_info, part,
+                                      track=name, excluded=tracks[other],
+                                      extraction=reports.get("신입", {}).get("raw_extraction"))
+    priority = ("지원", "검토 후 지원", "보류", "비추천")
+    best = min(reports, key=lambda name: priority.index(reports[name]["prediction"]["decision"]))
+    report = reports[best]
+    prediction = report["prediction"]
+    prediction["selected_track"] = best
+    prediction["track_decisions"] = {
+        name: {"decision": item["prediction"]["decision"], "lines": sorted(tracks[name]),
+               "checks": item["prediction"]["checks"]}
+        for name, item in reports.items()
+    }
+    report["elapsed_seconds"] = round(sum(item["elapsed_seconds"] for item in reports.values()), 3)
+    report["other_track"] = next(item for name, item in reports.items() if name != best)
+    return report
+
+
+def analyze_track(job, profiles, experience_map, profile_info, part, *, track=None, excluded=(), extraction=None):
     lines = job["text"].splitlines()
+    junior = policy.entry_allowed(lines) if track is None else track == "신입"
     entries, versions = catalog(profiles)
     policy.attach_spans(entries, experience_map)
     timings = {}
@@ -351,7 +623,11 @@ def analyze_single(job, profiles, experience_map, profile_info, part=None):
     start = time.perf_counter()
     stage = "extract"
     try:
-        posting = call("extract", {"posting": dict(enumerate(lines, 1))}, EXTRACT)
+        if extraction is None:
+            posting = call("extract", {"posting": dict(enumerate(lines, 1))}, EXTRACT)
+        else:
+            posting = extraction
+            timings["extract"] = {"seconds": 0, "ollama": {"cached": True}}
         stage = "source"
         field_lines = {field: posting[field] for field in ("company", "role", "deadline")}
         raw_extraction = dict(posting)
@@ -369,7 +645,60 @@ def analyze_single(job, profiles, experience_map, profile_info, part=None):
             posting["company"] = lines[0]
             posting.update({g: list(posting[g]) for g in (*GROUPS, "duties")})
             restored = restore_role_sections(posting, lines, part)
+        else:
+            title = job.get("role")
+            if (title and title in lines and
+                    (posting["role"] == UNKNOWN or re.fullmatch(
+                        r"(?:경력|신입)[\s·/년수무관경력신입포함제외()0-9~↑↓]*", posting["role"]
+                    ))):
+                posting["role"] = title
+            # Preserve raw extraction while sending omitted qualifications through matching.
+            posting.update({g: list(posting[g]) for g in (*GROUPS, "duties")})
+            restored.extend(restore_explicit_sections(posting, lines))
+            for row in check_sections(posting, lines):
+                if row["group"] == "notice":
+                    continue
+                posting[row["group"]].append({"line": row["line"], "parts": [row["quote"]]})
+                if row["line"] not in restored:
+                    restored.append(row["line"])
+        # Hide the other track from all downstream checks, including degree and tenure.
+        lines = ["" if n in excluded else line for n, line in enumerate(lines, 1)]
+        if excluded:
+            for group in (*GROUPS, "duties"):
+                posting[group] = [row for row in posting[group] if row["line"] not in excluded]
+            restored = [n for n in restored if n not in excluded]
+            seen = {row["line"] for group in (*GROUPS, "duties") for row in posting[group]}
+            for n in sorted(policy.qualification_tracks(job["text"].splitlines())[track] - seen):
+                target = "preferred" if "우대" in lines[n-1].split("(")[0] and "필수" not in lines[n-1] else "required"
+                posting[target].append({"line": n, "parts": [lines[n-1]]})
+                restored.append(n)
+        columns = stack_columns(lines, source_paths(job)) if not part and any(
+            re.fullmatch(r"(?:테크|기술)\s*스택", line) for line in lines) else {}
+        if columns:
+            for group in (*GROUPS, "duties"):
+                posting[group] = [r for r in posting[group] if r["line"] not in columns]
+            for n, group in columns.items():
+                posting[group].append({"line": n, "parts": [lines[n-1]]})
+        spans = work_context(posting, lines)
         tasks = split_conditions(posting, lines)
+        for task in tasks.values():
+            if task["line"] in columns:
+                task["group"] = columns[task["line"]]
+                task["table_column"] = task["group"]
+            if policy.preparation_only(task["quote"]):
+                task["group"] = "additional"
+                task["preparation"] = True
+        for task in tasks.values():
+            n = task["line"]
+            if (task["group"] == "duties" and n < len(lines)
+                    and re.fullmatch(r"[가-힣 ]{2,18}", lines[n-1])
+                    and len(lines[n]) > len(lines[n-1]) * 2
+                    and lines[n].rstrip().endswith(("합니다.", "니다.", "해요."))):
+                task["section_label"] = True
+            if task["line"] in spans:
+                a, b = spans[task["line"]]
+                task["context"] = " ".join(lines[a-1:b])
+                task["context_lines"] = [a, b]
         grouped = {group: {} for group in (*GROUPS, "duties")}
         for task in tasks.values():
             grouped[task["group"]].setdefault(task["line"], []).append(task["part"])
@@ -379,14 +708,16 @@ def analyze_single(job, profiles, experience_map, profile_info, part=None):
         stage = "match"
         selected = match_evidence(call, tasks, entries)
         stage = "review"
-        review = review_matches(call, posting, tasks, selected, versions, documents)
-        elapsed = round(time.perf_counter() - start, 3)
+        review = review_matches(call, posting, tasks, selected, junior, documents)
         stage = "validate"
         validate_review(review, tasks, selected, entries)
         result, evidence = build_prediction(
-            posting, lines, tasks, entries, selected, documents, review, versions
+            posting, lines, tasks, entries, selected, documents, review, versions, junior
         )
-    except (ValueError, KeyError, IndexError, RuntimeError, ConnectionError, TimeoutError) as exc:
+        stage = "compare"
+        compared = compare_duties(call, result, lines, tasks, review, versions, profiles)
+        elapsed = round(time.perf_counter() - start, 3)
+    except (ValueError, KeyError, IndexError, RuntimeError, ConnectionError, TimeoutError, HTTPError) as exc:
         exc.stage = stage
         raise
     comparison = compare_reference(job, result, posting)
@@ -409,6 +740,10 @@ def analyze_single(job, profiles, experience_map, profile_info, part=None):
         "comparison": comparison,
         "review_status": "근거 적합성 검토 필요",
     }
+    if len(review["reason"]) >= 160 and not re.search(r"[.!?。]$", review["reason"]):
+        report["review_status"] += " · 내부 사유 잘림 의심"
+    if compared:
+        report["raw_comparison"] = compared
     if restored:
         report["restored_lines"] = restored
     if fallback:

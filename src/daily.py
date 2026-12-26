@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import os
 import subprocess
 import threading
 import time
@@ -151,7 +152,8 @@ def analyze_one(row, source):
         elif exc.status_code in (502, 504):
             row["attempts"] = row.get("attempts", 0) + 1
             retry = (exc.status_code == 504 or exc.detail == "model_error"
-                     or str(exc.detail).endswith(("ConnectionError", "RemoteDisconnected", "ConnectionResetError")))
+                     or str(exc.detail).endswith(("ConnectionError", "RemoteDisconnected", "ConnectionResetError",
+                                                  "ConnectionRefusedError", "IncompleteRead")))
             row["status"] = "pending" if retry and row["attempts"] < 2 else "failed"
             row["reason"] = exc.detail
         else:
@@ -217,6 +219,17 @@ def step(action, now):
             except HTTPException as exc:
                 if exc.detail != "model_unavailable" or attempt == 4:
                     raise
+                if attempt == 0 and isinstance(exc.__cause__, ConnectionRefusedError):
+                    exe = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ollama/ollama.exe"
+                    try:
+                        subprocess.Popen(
+                            [str(exe), "serve"], creationflags=subprocess.CREATE_NO_WINDOW,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env={**os.environ, "OLLAMA_HOST": "127.0.0.1:11434"},
+                        )
+                    except OSError:
+                        # Keep retrying in case the desktop app starts independently.
+                        pass
                 time.sleep(15)
         following = next((r for r in queue if r is not pending and r["status"] == "pending"), None)
         try:

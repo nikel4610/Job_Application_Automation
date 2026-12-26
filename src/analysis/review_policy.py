@@ -178,6 +178,12 @@ def check_context(task, entries):
     check_named_skills(task, entries)
     projects = grouped_evidence(task, entries)
     task["experience_ids"] = sorted(projects)
+    if task.get("group") in ("duties", "required", "preferred", "additional") and not re.search("또는|중 하나|우대", task["part"]):
+        gap = evidence_checks.work_gap(task, projects.values())
+        if gap:
+            task["work_gap"] = gap
+            task["flags"].append(gap)
+            task["final"] = "확인 필요"
     actions = linked_actions(task["part"])
     work = tool_work_actions(task["part"]) if task["group"] == "required" else []
     actions.extend(work)
@@ -188,7 +194,10 @@ def check_context(task, entries):
         issue = (
             evidence_checks.language(part, texts, projects.values())
             or evidence_checks.retrieval(part, projects.values())
-            or evidence_checks.specific_work(part, projects.values())
+            or evidence_checks.specific_work(part, projects.values(), education=[
+                entries[n-1]["text"] for n in task["ids"]
+                if any(s["section"] == "education" for s in entries[n-1].get("sources", []))
+            ])
         )
         if issue:
             task["final"], reason = issue
@@ -252,6 +261,9 @@ def check_context(task, entries):
 
 
 def triage(task):
+    if task.get("preparation"):
+        task.update(priority=INFO, review_needed=False, review_reasons=[])
+        return
     flags = task["flags"]
     # Provenance, normalization and candidate selection are audit information.
     conflict = task["level"] != task["review_level"]
@@ -276,9 +288,9 @@ def triage(task):
 DEGREES = ("고졸", "전문학사", "학사", "석사", "박사")
 DEGREE = re.compile(
     r"(?P<doctor>박사)|(?P<master>석사)|"
-    r"(?P<associate>전문학사|전문대|대졸\s*\(\s*[23]|[23]\s*년제\s*대학)|"
+    r"(?P<associate>전문학사|전문대|(?:대졸|대학\s*졸업)\s*\(\s*[23]|[23]\s*년제\s*대학)|"
     r"(?P<bachelor>학사|대졸|대학교|대학\s*졸업|4\s*년제\s*대학|4년제\s*졸업)|"
-    r"(?P<school>고졸|고등학교)"
+    r"(?P<school>고졸|고교졸업|고등학교)"
 )
 
 
@@ -297,7 +309,7 @@ def degree_level(text):
 def degree_result(requirement, records):
     minimum = degree_level(requirement)
     if minimum is None or re.search(
-        "또는|동등|대체|이하|미만|제외|초과|자에 한|석박사|석·박사", requirement
+        "또는|동등|대체|준하는|상응|이하|미만|제외|초과|자에 한|석박사|석·박사", requirement
     ):
         return "확인 필요"
     levels = []
@@ -339,6 +351,15 @@ def education_checks(lines, entries):
             preferred = True
         if heading in ("자격요건", "지원자격", "필수요건"):
             preferred = False
+        # An inline track may put its required degree before a parenthetical preference.
+        inline_degree = re.match(r"^[\s•ㆍ*-]*(?:신입|경력)\s*[:：]\s*((?:학사|석사|박사)\s*이상)", line)
+        if inline_degree and not preferred and not re.search(r"또는|동등|대체|준하는|우대", line.split("(")[0]):
+            degree = degree_result(inline_degree[1], records.values())
+            major = "전공" in line.split("(")[0]
+            checks.append(dict(line=i+1, lines=[i+1], quote=line, minimum=inline_degree[1][:2],
+                               ids=list(records), degree=degree, major_review=major,
+                               final="확인 필요" if major and degree == "충족" else degree, group="required"))
+            continue
         label = re.match(r"^[\s•▪*-]*(?:최종\s*)?학력\s*[:：]?\s*(.*)", line)
         if not label and not re.match(
             r"^[\s•▪*-]*(?:고졸|전문학사|학사|석사|박사|대졸(?:\s*\([^)]*\))?)"
@@ -378,31 +399,53 @@ def education_checks(lines, entries):
                 group="preferred" if preferred or "우대" in lines[j] else "required",
             )
         )
+    # A structured minimum can be relaxed in the detailed qualifications.
+    for row in checks:
+        if row["group"] != "required" or row["degree"] != "미충족":
+            continue
+        for n, text in enumerate(lines, 1):
+            if row["minimum"] in text and re.search(
+                r"(?:동등|준하는|상응).{0,12}(?:경력|경험|역량)|(?:경력|경험).{0,10}대체", text
+            ) and "우대" not in text:
+                row.update(final="확인 필요", alternative_line=n)
+                break
     return checks
 
 
-def experienced_track_lines(lines):
-    """Only a separate entry-level track in the same section relaxes a tenure gate."""
-    result, pending = set(), set()
-    junior = senior = False
-    for n, line in enumerate(lines, 1):
-        label = line.strip()
-        if label in ("[신입]", "[경력]"):
-            senior = label == "[경력]"
-            junior |= not senior
-        elif re.match(
-            r"\[.+\]|(?:자격요건|지원자격|필수요건|우대사항|담당업무|근무조건|제출서류|\*?\s*공통)",
-            label,
-        ):
-            if junior:
-                result.update(pending)
-            pending.clear()
-            junior = senior = False
-        elif senior:
-            pending.add(n)
-    if junior:
-        result.update(pending)
+def qualification_tracks(lines):
+    """Pair only explicit alternatives inside one qualification section, keeping shared rows."""
+    result = {"신입": set(), "경력": set()}
+    pending = {"신입": set(), "경력": set()}
+    active = None
+    section = False
+    for n, text in enumerate([*lines, "[공통]"], 1):
+        label = text.strip()
+        if re.fullmatch(r"\[(신입|경력)\]", label) or (section and label in pending):
+            active = label.strip("[]")
+            continue
+        if section:
+            inline = re.match(r"^[•ㆍ*-]?\s*(신입|경력)\s*[:：]\s*(\S.*)", label)
+            if inline and not re.search(r"(?:신입|경력)\s*[:：]", inline[2]):
+                pending[inline[1]].add(n)
+                active = None
+                continue
+        heading = re.sub("[^가-힣]", "", label)
+        start = heading in ("자격요건", "지원자격", "필수요건", "지원요건")
+        if (start or re.match(r"\[.+\]|(?:우대사항|담당업무|근무조건|제출서류|\*?\s*공통)", label)
+                or heading in ("우대사항", "우대조건", "근무조건", "담당업무", "제출서류", "공통사항")):
+            if all(pending.values()):
+                for key in result:
+                    result[key].update(pending[key])
+            pending = {"신입": set(), "경력": set()}
+            active = None
+            section = start or (section and heading.startswith("공통"))
+        elif active and label:
+            pending[active].add(n)
     return result
+
+
+def experienced_track_lines(lines):
+    return qualification_tracks(lines)["경력"]
 
 
 def seniority(lines, entries):
@@ -418,6 +461,9 @@ def seniority(lines, entries):
     total = totals.pop()
     checks = []
     separate_track = experienced_track_lines(lines)
+    strict_details = {}
+    junior_allowed = any(re.search(r"신입\s*(?:또는|지원\s*가능|모집)", s) and "우대" not in s
+                         for s in lines)
     preferred = False
     for n, line in enumerate(lines, 1):
         heading = re.sub("[^가-힣]", "", line)
@@ -425,29 +471,44 @@ def seniority(lines, entries):
             preferred = True
         if heading in ("자격요건", "지원자격", "필수요건", "제출서류"):
             preferred = False
-        if preferred or "우대" in line or "신입" in line or "무관" in line:
+        if preferred or "우대" in line or re.search(r"신입(?!\s*제외)|경력\s*무관", line):
             continue
-        match = re.search(r"(\d+)\s*년\s*(?:이상|↑|~)", line)
-        if not match or not ("경력" in line or (n > 1 and lines[n - 2].strip() == "경력")):
+        match = re.search(r"(?<![\d.])(\d{1,2})\s*(?:년\s*(?:이상|↑|~)|[~∼–-]\s*\d+\s*년)", line)
+        if not match:
+            continue
+        if n < len(lines) and re.search(r"(?:부터|관련|분야의?)\s*$", line) and not re.match(
+            r"^\s*[•ㆍ*-]", lines[n]
+        ):
+            line += " " + lines[n]
+        if not ("경력" in line or re.search(r"경험", line)
+                or (n > 1 and lines[n - 2].strip() == "경력")):
             continue
         if int(match[1]) * 12 > total:
             amount = int(match[1]) * 12
-            exception = n in separate_track or bool(
+            summary = re.fullmatch(r"[\s•ㆍ*-]*(?:경력\s*[:：]?)?\s*[\d년\s~∼–↑-]+(?:이상.*)?", line)
+            exception = n in separate_track or (junior_allowed and bool(summary)) or bool(
                 re.search(
                     "준하는|대체|상응|또는.{0,18}(?:경험|역량|학위|가능|신입)", line[match.end() :]
                 )
             )
+            # A detailed mandatory requirement overrides a general listing and
+            # cannot be waived by an alternative for a different skill.
+            if not exception and re.search(r"[가-힣A-Za-z]{2,}\s+경력|경험|경력\s*:", line):
+                strict_details[amount] = n
             existing = next((x for x in checks if x["minimum_months"] == amount), None)
             if existing is not None:
                 if (existing["line"] in separate_track) == (n in separate_track):
-                    existing["exception"] |= exception
-                    existing["line"] = n
+                    if exception or not existing["exception"]:
+                        existing.update(exception=exception, line=n)
                 elif n not in separate_track:
                     existing.update(exception=exception, line=n)
             else:
                 checks.append(
                     {"line": n, "minimum_months": amount, "total_months": total, "exception": exception}
                 )
+    for row in checks:
+        if row["minimum_months"] in strict_details:
+            row.update(exception=False, line=strict_details[row["minimum_months"]])
     return checks
 
 
@@ -468,7 +529,10 @@ def summarize(tasks, skipped, documents, tenure, lines, education=()):
         for reason in row["review_reasons"]:
             add(row["priority"], row["line"], reason)
     for row in skipped:
-        add(REQUIRED if row["group"] == "required" else INFO, row["line"], "추출 누락")
+        if row["group"] == "notice":
+            add(INFO, row["line"], "근무 조건 확인")
+        else:
+            add(REQUIRED if row["group"] == "required" else INFO, row["line"], "추출 누락")
     followup = {
         n
         for n, line in enumerate(lines, 1)
@@ -500,6 +564,7 @@ def summarize(tasks, skipped, documents, tenure, lines, education=()):
             add(
                 priority,
                 row["line"],
+                "학력 대체 경력 확인" if "alternative_line" in row else
                 "학력 " + row["degree"] + (" · 전공 확인" if row["major_review"] else ""),
             )
     for row in tenure:
@@ -513,12 +578,251 @@ def summarize(tasks, skipped, documents, tenure, lines, education=()):
     return {key: [row for row in issues.values() if row["priority"] == key] for key in (REQUIRED, INFO)}
 
 
-def application_opinion(model_opinion, tasks, tenure, queue):
-    if any(not row["exception"] for row in tenure):
+def preparation_only(text):
+    """An application step does not establish an applicant's previous experience."""
+    return bool(re.search(r"포트폴리오|이력서|자기소개서|경력기술서", text)
+                and re.search(r"제출|첨부|발표", text)
+                and not re.search(r"경험|경력\s*\d|경력자|보유|자격증|전공|프로젝트\s*수행|역량|가능자", text))
+
+
+def review_capabilities(tasks, lines, entries, selected):
+    """Separate evidence for a related skill from proof of the exact qualification."""
+    for row in tasks.values():
+        if row["group"] != "required":
+            continue
+        part = row["part"]
+        if re.search(r"병역\s*(?:필|이행)|해외\s*여행.{0,8}결격", part) and not re.search(
+                r"경력|기술|실무|자격증|경험|[0-9]년|전공|학위|운전", part):
+            if row["final"] in ("확인 필요", "부분 충족"):
+                row["personal_check"] = True
+                row["flags"].append("병역·해외여행 등 개인 조건 직접 확인")
+        soft_skill = re.search(r"주도|이끌|리딩|협업", part) and not re.search(r"[A-Za-z]{2,}", part)
+        learning = (re.search(r"기초|기본", part) and re.search(r"습득|학습", part)
+                    and row["final"] == "부분 충족" and row.get("experience_ids"))
+        if ((soft_skill or learning) and re.search(r"할 수 있|하실 수 있|갈 수 있|가실 수 있|가능하", part)
+                and not re.search(r"해\s*본|경험|경력|실적|필수|이상|자격증|구축|개발", part)):
+            row["capability"] = True
+            if row["final"] != "충족":
+                row["flags"].append("수행 역량 확인 · 과거 동일 업무 경력 요구 없음")
+        if "강화학습" in part and "기본" in part and not re.search("또는|중 하나", part) and not any(
+                re.search(r"강화\s*학습|reinforcement learning", e["text"], re.I) for e in entries):
+            if row["final"] == "충족":
+                row["final"] = "부분 충족" if re.search("머신러닝|딥러닝", part) else "확인 필요"
+            row["flags"].append("강화학습 기초 지식 확인")
+        if (re.search(r"REST\s*API", part, re.I) and re.search("활용|사용|호출", part)
+                and not re.search("개발|설계|구축|경험|구현|필수", part)):
+            cited = [entries[n-1]["text"] for n in row["ids"]]
+            if not any(re.search(r"REST\s*API", text, re.I) for text in cited):
+                related = [i for i, entry in enumerate(entries, 1)
+                           if re.search(r"API.{0,25}(조회|호출|요청)", entry["text"], re.I)]
+                if row["final"] == "충족":
+                    row["final"] = "부분 충족" if related else "확인 필요"
+                if related:
+                    row["api_usage_refs"] = related
+                    selected.update({i: entries[i-1] for i in related})
+                row["flags"].append("API 호출 방식과 REST 연동 여부 확인")
+        # Bullet continuations may contain the qualification but omit the list of majors.
+        n = row["line"]
+        if n > 1 and re.search(r"관련 분야의? 학사.*또는.*준하는", part):
+            majors = lines[n-2]
+            for i, entry in enumerate(entries, 1):
+                if not any(s["section"] == "education" for s in entry["sources"]):
+                    continue
+                if any(major in entry["text"] for major in re.findall(r"[가-힣]{2,}공학", majors)):
+                    row["major_ref"] = i
+                    row["major_line"] = n-1
+                    selected[i] = entry
+                    break
+
+
+def equivalent_development(mandatory):
+    """Permit review of an explicit equivalent-skill route, never infer years worked."""
+    alternatives = [r for r in mandatory if r.get("experience_ids") and re.search(
+        r"(?:소프트웨어|SW)\s*개발\s*경력.*또는.{0,15}(준하는|동등).{0,10}역량", r["part"], re.I)]
+    if not alternatives:
+        return False
+    supported = [r for r in mandatory if r["final"] == "충족" and r.get("experience_ids")]
+    if not any(re.search("프로그래밍|코딩|개발 능력", r["part"]) for r in supported):
+        return False
+    return all(r in alternatives or (r["final"] == "충족" and r["ids"])
+               or (r.get("api_usage_refs") and r["final"] == "부분 충족") for r in mandatory)
+
+
+def entry_allowed(lines):
+    if any(re.search(r"신입\s*(?:제외|불가|지원\s*불가)", s) for s in lines):
+        return False
+    return any(re.search(r"경력\s*무관|신입(?!\s*(?:교육|연수|우대|사원\s*교육))", s)
+               and not re.search(r"우대|급여|연봉|인턴십 안내", s) for s in lines)
+
+
+def review_entry_requirements(tasks, lines, entries, *, junior=None):
+    """Allow a manual review of junior-level gaps without promoting a grade."""
+    if junior is None:
+        junior = entry_allowed(lines)
+    related = []
+    for row in tasks.values():
+        if junior and row["group"] == "required" and "line" in row:
+            n = row["line"]
+            for start in (n-1, n):
+                if 0 < start < len(lines) and re.fullmatch(
+                        r"[\s•ㆍ*-]*(?:경력\s*[:：]\s*)?신입\s*(?:또는|및|/)\s*경력\s*\(\d+\s*년\s*(?:미만|이하)\)",
+                        lines[start-1] + " " + lines[start]):
+                    row["junior_track"] = True
+        if junior and row["group"] == "duties" and re.search(
+                r"장애\s*(?:처리|분석|대응)|트러블슈팅|trouble\s*shooting|운영\s*및\s*유지보수", row["part"], re.I):
+            refs = [n for n in row["ids"] if re.search(
+                r"(?:장애|오류).{0,80}(?:분석|대응|복구|수정)", entries[n-1]["text"])]
+            if refs and row.get("experience_ids"):
+                row["troubleshooting_refs"] = refs
+        if row["group"] not in ("required", "duties") or row["final"] != "충족":
+            continue
+        # Generic school and personality matches cannot justify a technical exception.
+        for pattern in (r"\bAPI", r"오류|장애|트러블슈팅", r"자동화", r"데이터\s*처리", r"문서화"):
+            if re.search(pattern, row["part"], re.I) and any(
+                re.search(pattern, entries[n - 1]["text"], re.I) for n in row["ids"]
+            ):
+                related.append(row["line"])
+                break
+    for row in tasks.values():
+        if row["group"] != "required" or row["final"] == "충족":
+            continue
+        part = row["part"]
+        if re.search(r"교육.*이수자|이수\s*필수", part):
+            row["training_check"] = True
+            row["flags"].append("지원 전 교육 이수 여부 확인")
+            continue
+        if not (junior and related and row.get("missing_required_skill")):
+            continue
+        if re.search(r"필수|실무|구축|배포|운영\s*경험|개발\s*경험|프로젝트|\d+\s*년", part):
+            continue
+        if re.search(r"기본|기초|이해|입문|학습 가능", part):
+            reason = "기초 지식·사용 가능 여부 확인"
+        elif re.search(r"사용\s*경험", part) and re.search(r"[,·]", part) and any(
+            re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", entries[n - 1]["text"], re.I)
+            for word in re.findall(r"[A-Za-z][A-Za-z0-9+#]+", part) if word.lower() not in ("or", "and")
+            for n in row["ids"]
+        ):
+            reason = "일부 도구만 근거 있음 · 나머지 사용 경험 확인"
+        else:
+            continue
+        row["related_lines"] = sorted(set(related))
+        row["flags"].append(reason)
+
+
+def entry_review_supported(mandatory, tasks, education, queue):
+    """Surface qualified beginners for human review without changing any evidence grade."""
+    if any("추출 누락" in row.get("reasons", []) for row in queue[REQUIRED] if isinstance(row, dict)):
+        return False
+    duties = [t for t in tasks.values() if t["group"] == "duties" and not t.get("section_label")]
+    if not duties:
+        return False
+    verified_degree = any(r["group"] == "required" and r["final"] == "충족" for r in education)
+    supported = []
+    alternative = False
+    for row in mandatory:
+        part = row["part"].strip(" -•ㆍ*")
+        if row.get("junior_track"):
+            continue
+        if re.fullmatch(r"(?:경력(?:사항)?\s*[:：]\s*)?(?:신입|경력\s*무관(?:\s*\(신입\s*(?:지원\s*가능|포함)\))?)", part):
+            continue
+        if re.fullmatch(
+                r"(?:경력\s*[:：]\s*)?신입\s*(?:[/·,]|및|또는)\s*경력직?\s*\(?\s*(?:경력\s*)?"
+                r"(?:연수\s*무관|\d+\s*년\s*(?:이상\s*~\s*\d+\s*년\s*)?(?:이상|이하|이내|미만))"
+                r"(?:,\s*[가-힣 ~]+급\s*팀원)?\)?", part):
+            continue
+        if re.fullmatch(r"고용형태\s*[:：]\s*정규직(?:\s*\(수습[^)]*\))?", part):
+            continue
+        if row["final"] != "미충족" and (row.get("personal_check") or row.get("capability")):
+            continue
+        if row.get("related_lines"):
+            # Only the separately checked beginner-level exception is eligible.
+            continue
+        if row["final"] == "충족" and row["ids"]:
+            supported.append(row)
+        elif verified_degree and row.get("major_ref") and row["final"] != "미충족":
+            alternative = True
+        elif (verified_degree and re.match(r"신입\s*[:：]\s*학사\s*또는\s*석사", part)
+              and row.get("experience_ids") and row.get("review_level") == "충족"
+              and not re.search(r"\d+\s*년|필수|자격증", part)):
+            # The compound line remains unverified. Only consider it for manual review.
+            alternative = True
+        elif (row["final"] == "부분 충족" and row.get("experience_ids")
+              and re.search(r"문제.{0,12}해결|협업|의사소통", part)
+              and not re.search(r"필수|경력|경험|자격증|\d+\s*년", part)):
+            continue
+        elif (verified_degree and re.search(r"관련\s*전공.*또는.*준하는\s*경력", part)
+              and row["final"] != "미충족"):
+            alternative = True
+        else:
+            return False
+    if not supported:
+        return False
+    if alternative:
+        return any(t.get("experience_ids") and re.search(r"개발|연구|분석|구축|프로젝트|직접 수행", t["part"]) for t in supported)
+    if any(t.get("experience_ids") and re.search(r"직접.{0,16}경험|개발 경험|운영 경험", t["part"])
+           for t in supported):
+        return True
+    if any(re.search(r"자격증|기사|교육.*이수", t["part"]) for t in supported):
+        return True
+    if verified_degree and any(t.get("troubleshooting_refs") for t in duties):
+        return True
+    return any(t["final"] == "충족" and t.get("experience_ids") and not t.get("work_gap")
+               and re.search(r"검수|정합성|분석|개발|구축|자동화|전처리|적재|수집|오류|설계|테스트|트러블슈팅", t["part"])
+               for t in duties)
+
+
+def fails_minimum(tenure, education):
+    return (any(row["group"] == "required" and row["final"] == "미충족" for row in education)
+            or any(not row["exception"] for row in tenure))
+
+
+def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, entry_allowed=False):
+    if fails_minimum(tenure, education):
         return "비추천"
-    if model_opinion != "지원":
-        return model_opinion
     mandatory = [row for row in tasks.values() if row["group"] == "required"]
+    complete = not any("추출 누락" in r.get("reasons", []) for r in queue.get(REQUIRED, [])
+                       if isinstance(r, dict))
+    if (not mandatory and entry_allowed and complete and not tenure
+            and any(t.get("table_column") == "additional" for t in tasks.values())
+            and any(t.get("table_column") == "preferred" and t["final"] == "충족" and t["ids"]
+                    for t in tasks.values())
+            and any(t.get("table_column") == "duties" and t["final"] == "충족"
+                    and t.get("experience_ids") and not t.get("work_gap") for t in tasks.values())):
+        return "검토 후 지원"
+    if (complete and not tenure and equivalent_development(mandatory)
+            and any(t["group"] == "duties" and t.get("experience_ids") and t["final"] == "충족"
+                    for t in tasks.values())
+            and not any(t["final"] == "미충족" or t.get("missing_required_domain") or t.get("missing_required_skill")
+                        or t.get("work_gap") or t.get("training_check") for t in mandatory)):
+        return "검토 후 지원"
+    if model_opinion == "비추천":
+        # A career-only route is not itself a rejection of a candidate with work history.
+        if not entry_allowed and any(row.get("experience_ids") and row["final"] == "충족"
+                                     for row in mandatory):
+            return "보류"
+        return model_opinion
+    if model_opinion == "보류" and not entry_allowed:
+        return "보류"
+    if any(row.get("training_check") or row.get("missing_required_domain")
+           or (row.get("missing_required_skill") and not row.get("related_lines")) for row in mandatory):
+        return "보류"
+    scoped = [r for r in tasks.values() if r.get("work_scope") and r["group"] == "duties"]
+    if (not entry_allowed and scoped and all(r.get("work_gap") for r in scoped)
+            and not any(r["group"] == "duties" and r["final"] == "충족"
+                        and not r.get("work_gap") and r.get("experience_ids") for r in tasks.values())):
+        return "보류"
+    if any(r.get("work_gap") and r.get("work_scope") for r in mandatory):
+        return "보류"
+    # A junior opening can still require prior work on a specific task.
+    for row in mandatory:
+        if (row["final"] in ("확인 필요", "유사 경험", "미충족")
+                and re.search(r"(?:이끈|수행한|적용|구축|운영|설계|개발|구현|실무|해\s*본)\s*경험", row["part"])
+                and not re.search(r"또는|준하는|동등|우대|있으면|선호", row["part"])):
+            return "보류"
     if not mandatory or all(row["final"] in ("확인 필요", "유사 경험") for row in mandatory):
         return "보류"
+    if model_opinion == "보류":
+        if tenure or not entry_review_supported(mandatory, tasks, education, queue):
+            return "보류"
+        return "검토 후 지원"
     return "검토 후 지원" if queue[REQUIRED] else model_opinion

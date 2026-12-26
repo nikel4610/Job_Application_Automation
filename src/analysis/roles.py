@@ -15,6 +15,53 @@ def needs_split(lines):
                 or sections.count("DQ") > 1 or headings.count("상세확인및지원하기") > 1)
 
 
+def stack_columns(lines, paths):
+    """Map single-role HTML cells back to complete, unique lines of this revision."""
+    from bs4 import BeautifulSoup
+
+    groups = {"담당업무": "duties", "주요업무": "duties", "테크스택": "additional",
+              "기술스택": "additional", "우대사항": "preferred", "자격요건": "required",
+              "지원자격": "required", "필수요건": "required"}
+    compact = [re.sub(r"\s+", "", line) for line in lines]
+    if not {"테크스택", "기술스택"}.intersection(compact):
+        return {}
+    text = "".join(compact)
+    offsets = {0: 0}
+    size = 0
+    for i, line in enumerate(compact, 1):
+        size += len(line)
+        offsets[size] = i
+    for path in paths:
+        soup = BeautifulSoup(path.read_text(encoding="utf-8-sig"), "html.parser")
+        for table in soup.select(".user_content table"):
+            rows = [[re.sub(r"\s+", "", cell.get_text()) for cell in tr.find_all(["td", "th"], recursive=False)]
+                    for tr in table.find_all("tr") if tr.find_parent("table") is table]
+            if len(rows) != 2:
+                continue
+            headers, cells = rows
+            if (len(headers) != len(cells) or not {"테크스택", "기술스택"}.intersection(headers)
+                    or not {"담당업무", "주요업무"}.intersection(headers)):
+                continue
+            block = "".join(headers + cells)
+            if text.count(block) != 1:
+                continue
+            pos = text.index(block) + len("".join(headers))
+            mapping = {}
+            for header, cell in zip(headers, cells):
+                end = pos + len(cell)
+                if pos not in offsets or end not in offsets:
+                    break
+                if header in groups:
+                    for n in range(offsets[pos]+1, offsets[end]+1):
+                        mapping[n] = ("required" if groups[header] == "additional"
+                                      and re.search(r"필수(?!\s*(?:아님|제외))", lines[n-1])
+                                      else groups[header])
+                pos = end
+            else:
+                return mapping
+    return {}
+
+
 def table_rows(lines, paths):
     """Trust saved HTML boundaries only if every row matches this exact text revision."""
     from bs4 import BeautifulSoup

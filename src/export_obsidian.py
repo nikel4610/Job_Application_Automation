@@ -113,9 +113,21 @@ def snapshot(root, day, results, state, db):
             if "roles" in pred:
                 label = LABELS.get(position["recommendation"], "직접 확인")
                 details.extend([f"#### {clean(position['role'])} · {position['decision']} · {label}", ""])
-                note = position.get("exclusion") or position.get("hold_reason")
-                if note:
-                    details.extend([clean(note), ""])
+            if position.get("track_decisions"):
+                choices = " · ".join(f"{key} {value['decision']}" for key, value in position["track_decisions"].items())
+                details.extend([f"{choices} ({position['selected_track']} 기준)", ""])
+            note = position.get("exclusion") or position.get("hold_reason") or position.get("entry_review")
+            if note:
+                details.extend([clean(note), ""])
+            if position.get("resume_basis_note"):
+                details.extend([clean(position["resume_basis_note"]), ""])
+            recommended = position["decision"] in ("지원", "검토 후 지원")
+            if position.get("resume_basis") and (recommended or position.get("compared_sections")):
+                details.append("**이력서 선택에 반영한 업무**" if recommended else
+                               "**이력서 비교에 참고한 업무 · 지원 추천 제외**")
+                for item in position["resume_basis"]:
+                    details.append(f"- {clean(item['quote'])}")
+                details.append("")
             levels = Counter(position.get("levels", {}).values())
             if levels:
                 details.extend(["조건별 판정  " + " · ".join(f"{clean(k)} {n}건" for k, n in levels.items()), ""])

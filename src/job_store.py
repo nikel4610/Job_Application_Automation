@@ -74,6 +74,15 @@ def current(db, key):
     ).fetchone()
 
 
+def recommendation_text(job):
+    lines = job["text"].splitlines()
+    company = job.get("company")
+    if company and len(lines) > 1 and lines[0] == company and lines[1] == job.get("role"):
+        lines[1] = lines[1].removeprefix(company + " ")
+    return [line.replace("접수양식 사람인 이력서 양식 제출서류", "접수양식 제출서류")
+            if line.startswith("지원방법 ") else line for line in lines]
+
+
 def save_job(db, job):
     key = job["platform"], job["id"]
     if key[0] not in SITES or not re.fullmatch("[1-9][0-9]*", key[1]) or not job["text"].strip():
@@ -84,7 +93,11 @@ def save_job(db, job):
     stamp = stamp.astimezone(KST).isoformat()
     old = current(db, key)
     if old:
-        if json.loads(old["source"])["text"] == job["text"]:
+        previous = json.loads(old["source"])
+        if previous["text"] == job["text"] or (
+            key[0] == "saramin" and previous.get("images_to_review") == job.get("images_to_review")
+            and recommendation_text(previous) == recommendation_text(job)
+        ):
             db.execute(
                 "UPDATE jobs SET last_seen=max(last_seen,?) WHERE site=? AND number=?", (stamp, *key)
             )

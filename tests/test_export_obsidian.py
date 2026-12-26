@@ -35,6 +35,7 @@ class ExportTests(unittest.TestCase):
                 stream.write("내 메모")
             with job_store.database(root) as db:
                 pred = {"decision": "검토 후 지원", "recommendation": "data_engineer",
+                        "resume_basis": [{"line": 3, "quote": "원천 데이터 정제"}],
                         "review_queue": {"필수 확인": [{"quote": "조건", "reasons": ["근거"]}]}}
                 db.execute("INSERT INTO reports VALUES (?,?,?,?,?,?,?)",
                            ("saramin", "12", 1, "test.json", "fake", "extended", json.dumps(pred)))
@@ -44,6 +45,7 @@ class ExportTests(unittest.TestCase):
             out = resume.read_text(encoding="utf8")
             self.assertIn("데이터 엔지니어", out)
             self.assertIn("조건 (근거)", out)
+            self.assertIn("원천 데이터 정제", out)
             self.assertTrue(out.endswith("내 메모"))
             stamp = resume.stat().st_mtime_ns
             export(root, root)
@@ -52,6 +54,12 @@ class ExportTests(unittest.TestCase):
                 job_store.set_status(db, ("saramin", "12"), "지원 완료")
             export(root, root)
             self.assertIn("보류 및 추천 제외 1건", resume.read_text(encoding="utf8"))
+            pred.update(decision="보류", hold_reason="지원 전 교육 이수 여부 확인", compared_sections=["experience"])
+            with job_store.database(root) as db:
+                db.execute("UPDATE reports SET prediction=? WHERE number='12'", (json.dumps(pred),))
+            export(root, root)
+            self.assertIn(pred["hold_reason"], resume.read_text(encoding="utf8"))
+            self.assertIn("이력서 비교에 참고한 업무 · 지원 추천 제외", resume.read_text(encoding="utf8"))
 
     def test_manual_note_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -80,8 +80,22 @@ def normalize(row):
     )
 
 
+def conversion_notice(detail):
+    """Return a conditional offer even when the search header says permanent."""
+    for line in detail.splitlines():
+        if not re.search(r"정규직\s*(?:으로(?:의)?\s*)?전환", line):
+            continue
+        if re.search(r"정규직\s*(?:\([^)]*\))?\s*[,/·]\s*(?:계약직|인턴)|[,/·]\s*정규직\s*(?:\([^)]*\))?$", line):
+            continue
+        if re.search(r"(?:수습|계약|인턴|평가|종료|이후|전환\s*(?:형|여부|검토|가능|심사))", line):
+            return line
+    return ""
+
+
 def regular_evidence(detail, role=""):
     """Only accept a direct option in a single role's description."""
+    if conversion_notice(detail):
+        return ""
     # A role-specific label takes precedence over the posting-wide summary.
     labels = []
     for line in detail.splitlines():
@@ -174,7 +188,9 @@ def saramin_html(path, *, mixed=False):
             raise ValueError("id_mismatch")
         url, stamp = meta["url"], meta.get("collected_at", stamp)
     row = normalize(dict(url=url, text=text, collected_at=stamp))
-    if mixed or re.search(r"근무형태\n정규직\s*[,·/]", "\n".join(lines[:10])):
+    if conversion_notice(detail):
+        row["regular_evidence"] = ""
+    elif mixed or re.search(r"근무형태\n정규직\s*[,·/]", "\n".join(lines[:10])):
         row["regular_evidence"] = regular_evidence(detail, role)
     row["images_to_review"] = len(body.select("img"))
     return row

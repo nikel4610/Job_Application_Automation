@@ -8,11 +8,126 @@ SPEECH = "회화|커뮤니케이션|소통|대화|의사소통|비즈니스|구�
 SCORES = ("NL", "NM", "NH", "IL", "IM", "IM1", "IM2", "IM3", "IH", "AL")
 
 
-def specific_work(part, projects):
+# A different data source or a general analysis project cannot substantiate
+# hands-on experience in a named domain.
+DOMAINS = (
+    (r"신용\s*평가\s*(?:모형|모델)", r"신용\s*평가|신용\s*스코어|credit scoring", "신용평가 모형"),
+    (r"음성\s*데이터.*처리.*경험", r"(?:음성|오디오|speech|audio)\s*(?:데이터|코퍼스|신호|data|corpus)", "음성 데이터 처리"),
+    (r"여신.*심사.*경험", r"여신|대출\s*심사|fraud|부정\s*거래", "여신 심사·사기 탐지"),
+    (r"온톨로지.*지식\s*그래프", r"온톨로지|지식\s*그래프|ontology|knowledge graph", "온톨로지"),
+    (r"신약\s*개발.*연구.*경력", r"신약\s*개발|의약품\s*개발", "신약개발 연구"),
+)
+
+
+def missing_domain(part, texts):
+    for pattern, evidence, label in DOMAINS:
+        if re.search(pattern, part, re.I) and not any(re.search(evidence, t, re.I) for t in texts):
+            return label
+
+
+# Domain and performed action must occur in one experience, not just in a job title.
+WORK_SCOPE = (
+    (r"게임|미디어아트|언리얼|유니티", r"게임|미디어아트|Unity|Unreal", r"개발|제작|구현|활용", "게임 개발"),
+    (r"멀티뷰|관절 (?:추론|각도)|키포인트|역운동학|3D 복원", r"멀티뷰|키포인트|관절|3D 복원|triangulation", r"추론|복원|개발|추정", "자세 추정·3D 복원"),
+    (r"AIoT|기출시|기기 대상|앱.{0,8}검증|SW 검증업무", r"앱|기기|AIoT|모바일|소프트웨어", r"시험|검증|테스트|QA", "앱·기기 검증"),
+    (r"자산관리|임대차|근무환경|월 고정비|인테리어|자산 관리", r"자산관리|자산 관리|임대차|근무환경|고정비|인테리어", r"운영|구매|관리|계약|기획|분석", "총무·자산 관리"),
+    (r"영업|신규 고객|파트너사|제품 홍보", r"영업|신규 고객|파트너사|제품 홍보", r"발굴|영입|영업|관리|제안|홍보", "영업"),
+    (r"자동차 분야|Automotive SPICE|ISO 26262", r"자동차|차량|ASPICE|ISO 26262", r"지원|프로세스|구축|적용|검증", "차량 개발 프로세스"),
+    (r"\bISP\b|ISMP|지능정보화|IT컨설팅", r"\bISP\b|ISMP|지능정보화|IT컨설팅", r"수행|수립|기획|컨설팅", "정보화 계획"),
+    (r"Salesforce|CRM 구축", r"Salesforce|CRM", r"구축|연동|개발|관리", "CRM"),
+    (r"프로젝트 관리|개발 PM|Project Manager", r"\bPM\b|프로젝트 관리|일정 관리", r"담당|관리|수행", "프로젝트 관리"),
+    (r"프로젝트.*(?:일정 관리|진행 상황)|요구사항 정리.*산출물", r"프로젝트|고객", r"일정 관리|산출물|진행 상황", "프로젝트 조율"),
+    (r"제안서.*(?:기획서|보고서)|기획서.*작성", r"기획서|제안서|보고서", r"작성|제작|기획", "제안·기획 문서"),
+    (r"의료기기.*영상 처리", r"의료|MRI|CT 영상", r"연구|전처리|분할|변환", "의료영상"),
+    (r"인허가|장비 연동·제어", r"인허가|장비 연동|장비 제어", r"작성|구현|연동|개발", "의료기기 인허가·제어"),
+)
+
+
+def work_gap(task, projects):
+    if task.get("section_label"):
+        return "업무 소제목은 수행 근거에서 제외"
+    text = task.get("context", task.get("quote", task["part"]))
+    if task["group"] == "duties":
+        for pattern, action, label in (
+            (r"신호\s*처리", "처리|알고리즘|연구", "신호 처리"),
+            (r"장비 측정|측정 장비", "분석|검증", "장비 측정"),
+            (r"수치 해석", "평가|실험|분석", "수치 해석"),
+            (r"Windows GUI", "구현|개발", "Windows GUI"),
+        ):
+            if re.search(pattern, task["part"], re.I) and not any(
+                re.search(pattern, p, re.I) and re.search(action, p, re.I) for p in projects
+            ):
+                task["work_scope"] = label
+                return label + " 수행 근거 확인 필요"
+    for subject, target, action, label in WORK_SCOPE:
+        if label == "영업" and re.search(r"파트너사.{0,6}기술 협업", text) and "영업" not in text:
+            continue
+        if label == "영업" and re.search(r"영업.*(?:관심|업무\s*자동화)", text):
+            if not re.search(r"영업\s*(?:경력|경험|실무|담당|수행)|신규 고객|파트너사|제품 홍보", text):
+                continue
+        if label == "총무·자산 관리" and re.search(r"(?:PC|IT|전산)\s*(?:장비\s*)?자산", text, re.I):
+            if not re.search(r"총무|임대차|근무환경|고정비|인테리어", text):
+                subject = target = r"(?:PC|IT|전산)\s*(?:장비\s*)?자산"
+                action, label = "실사|관리|구매", "IT 자산 관리"
+        if not re.search(subject, text, re.I):
+            continue
+        task["work_scope"] = label
+        if not any(re.search(target, p, re.I) and re.search(action, p, re.I) for p in projects):
+            return label + " 대상과 수행 행동이 같은 경험에서 확인되지 않음"
+    if task["group"] == "duties" and task.get("tool_groups") and "EXAMPLE" not in task.get("logic", []):
+        if not any(all(any(re.search(r"(?<![a-z])" + re.escape(tool) + r"(?![a-z])", p, re.I)
+                           for tool in alternatives) for alternatives in task["tool_groups"]) for p in projects):
+            return "명시된 기술을 같은 경험에서 사용한 근거 확인 필요"
+    if task["group"] == "duties" and re.search(
+            r"대상$|^.{0,12}협업과 성과 창출$|^문제 발견$|^아이디어 제안$|누구의 요구사항이라도|새로운 영역/이슈", text):
+        return "업무 대상이나 수행 내용이 불명확해 직접 확인 필요"
+
+
+def specific_work(part, projects, *, education=()):
     """Require the named subject and activity in the same cited experience."""
+    if re.search(r"관심|학습\s*의지|커리어를\s*만들", part):
+        return "확인 필요", "지원자의 관심 분야와 의지 직접 확인"
+    domain = missing_domain(part, projects)
+    if domain:
+        return "확인 필요", domain + " 근거 확인"
+    for pattern, evidence, label in (
+        (r"병역.*해외여행", r"병역|군필|군\s*면제", "병역"),
+        (r"병역.*해외여행", r"해외여행.*결격", "병역 및 해외여행 가능 여부"),
+        (r"온프렘.*Data Warehouse", r"온프렘|온프레미스|on-prem|data warehouse|데이터\s*웨어하우스", "온프렘 연동 또는 데이터 웨어하우스"),
+        (r"누수\s*점검", r"누수|leakage", "데이터 누수 점검"),
+        (r"Ablation Study", r"ablation|절제\s*실험|제거\s*실험", "구성 요소 제거 실험"),
+        (r"음성\s*데이터", r"(?:음성|오디오|speech|audio)\s*(?:데이터|코퍼스|신호|data|corpus)", "음성 데이터"),
+        (r"테스트\s*시나리오.*작성", r"테스트\s*(?:시나리오|케이스)|test case", "테스트 시나리오 작성"),
+        (r"컴퓨터\s*공학.*전공", r"컴퓨터\s*공학|전산학|소프트웨어\s*공학", "관련 전공 인정 여부"),
+        (r"서버를?\s*개발하고\s*운영", r"(?:백엔드|서버|backend)\s*(?:개발|구현|구축)|서버를\s*개발", "서버 개발·운영"),
+        (r"서비스\s*아키텍처.*설계", r"아키텍처|architecture", "서비스 아키텍처 설계"),
+        (r"서버\s*이중화", r"이중화|failover", "서버 이중화"),
+        (r"IT\s*인프라\s*구축", r"인프라|infrastructure", "IT 인프라"),
+        (r"실제\s*운전", r"실제\s*운전|운전\s*가능", "실제 운전 가능 여부"),
+        (r"디자인\s*패턴", r"디자인\s*패턴|design pattern", "디자인 패턴"),
+        (r"VPC.*Subnet.*DNS", r"VPC|서브넷|subnet|DNS", "네트워크 기초"),
+        (r"Monitoring.*Logging.*Tracing", r"모니터링|로깅|트레이싱|관측성|monitoring|logging|tracing", "모니터링 구축"),
+        (r"Jira.*Confluence", r"Jira|Confluence|협업\s*(?:툴|도구)", "협업 도구"),
+        (r"Hugging Face", r"Hugging\s*Face|허깅페이스", "모델 플랫폼"),
+    ):
+        if label == "관련 전공 인정 여부":
+            majors = re.findall(r"[가-힣]{1,10}공학", part)
+            if any(major + "과" in record for major in majors for record in education):
+                continue
+        if re.search(pattern, part, re.I) and not any(re.search(evidence, t, re.I) for t in projects):
+            return "확인 필요", label + " 근거 확인"
+    if re.search(r"신약\s*개발.*연구.*경력", part):
+        if not any(re.search(r"신약\s*개발|의약품\s*개발", text) and "연구" in text for text in projects):
+            return "확인 필요", "신약개발 연구 경력 근거 확인"
+    if re.search(r"관리회계\s*(?:or|또는)\s*ALM", part, re.I):
+        if not any(re.search(r"관리회계|(?<![a-z])ALM(?![a-z])", text, re.I) for text in projects):
+            return "확인 필요", "관리회계 또는 ALM 업무 근거 확인"
     if re.search(r"또는|혹은|중 하나", re.sub(r"상용\s*또는\s*오픈소스", "", part)):
         return
     rules = (
+        (r"분산\s*처리", r"query engine|쿼리\s*엔진", r"튜닝"),
+        (r"Airflow", r"최적화"),
+        (r"Unreal Engine|언리얼\s*엔진", r"개발|최적화"),
         (r"오픈\s*소스\s*모델", r"수정", r"학습|파인튜닝"),
         (r"\bSTT\b|음성\s*인식|Whisper", r"파인\s*튜닝|미세\s*조정"),
         (r"Splunk", r"구축|운영|유지보수"),

@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime
@@ -94,6 +95,15 @@ class DailyTests(unittest.TestCase):
         self.run_step("finish")
         self.assertEqual(self.toast.call_args.args[2], 1)
 
+
+    def test_transport_retry_stops_after_second_failure(self):
+        self.add("3")
+        self.analyze.side_effect = [HTTPException(502, "match:IncompleteRead"),
+                                    HTTPException(502, "review:ConnectionRefusedError")]
+        self.run_step("collect")
+        self.assertEqual(self.run_step("next"), "next")
+        self.assertEqual(self.run_step("next"), "finish")
+        self.assertEqual(self.analyze.call_count, 2)
 
     def test_report_and_saved_analysis_recovery(self):
         self.add("4")
@@ -257,12 +267,45 @@ class DailyTests(unittest.TestCase):
         self.assertTrue(all((self.root / r["source"]).exists() for r in queue))
         self.analyze.assert_called_once()
 
+    def test_regular_header_does_not_override_conditional_offer(self):
+        from src.collection import site_search
+        from src.collection.sources import conversion_notice
+        notice = "두 달간 계약 근무 후 정규직 전환 여부 심사"
+        page = f"""<title>[가상] 엔지니어 - 사람인</title>
+        <div class="jv_summary">근무형태<b>정규직</b>근무지역<b>서울</b></div>
+        <div class="jv_detail"><div class="user_content jobsViewDetail_1">
+        <p>담당업무</p><p>데이터 수집과 검증, 서버 개발 및 장애 처리와 배포 자동화를 담당합니다.</p>
+        <p>근무형태</p><p>{notice}</p></div></div>
+        <div class="jv_howto">채용시 마감 지원방법 지원서 제출</div>""".encode()
+        item = dict(platform="saramin", id="1", status="needs_body", career="신입 · 정규직")
+        with patch.object(site_search, "read_page", return_value=page), patch.object(site_search.time, "sleep"):
+            site_search.fetch_details([item], 1, self.root)
+        self.assertEqual(item["status"], "review_employment")
+        self.assertEqual(conversion_notice("근무형태\n" + notice), notice)
+        self.assertFalse(conversion_notice("정규직(수습 3개월)"))
+        self.assertFalse(conversion_notice("정규직, 계약직(정규직 전환 가능)"))
+
     def test_model_starts_late_without_recollecting(self):
         self.add("1")
         self.run_step("collect")
         daily.check_model.side_effect = [HTTPException(503, "model_unavailable"), None]
-        with patch.object(daily.time, "sleep") as sleep:
+        with patch.object(daily.time, "sleep") as sleep, patch.object(subprocess, "Popen") as start:
             self.assertEqual(self.run_step("next"), "finish")
+        start.assert_not_called()
         sleep.assert_called_once_with(15)
+        self.search.assert_called_once()
+        self.analyze.assert_called_once()
+
+    def test_stopped_ollama_starts_once_and_resumes(self):
+        self.add("1")
+        self.run_step("collect")
+        error = HTTPException(503, "model_unavailable")
+        error.__cause__ = ConnectionRefusedError()
+        daily.check_model.side_effect = [error, error, None]
+        with patch.object(daily.time, "sleep"), patch.object(subprocess, "Popen") as start:
+            self.assertEqual(self.run_step("next"), "finish")
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[0][1], "serve")
+        self.assertEqual(start.call_args.kwargs["env"]["OLLAMA_HOST"], "127.0.0.1:11434")
         self.search.assert_called_once()
         self.analyze.assert_called_once()

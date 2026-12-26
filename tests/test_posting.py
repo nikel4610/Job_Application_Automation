@@ -39,6 +39,137 @@ class PostingTests(unittest.TestCase):
             self.assertEqual(list(model.call_args_list[0].args[1]), ["posting"])
             return json.loads(path.read_text(encoding="utf-8"))
 
+    def test_compare_resume_lines_only_uses_actual_duties(self):
+        self.job["text"] += "\n요청 내역 분류\n통계 지표 설계"
+        for n in (6, 7):
+            self.posting["duties"].append({"line": n, "parts": [self.job["text"].splitlines()[n-1]]})
+            self.match[f"L{n}_1"] = {"ids": [], "level": "확인 필요"}
+            self.review["levels"][f"L{n}_1"] = "확인 필요"
+        self.review["resume_lines"] = {"automation": 6, "data_engineer": 7}
+        pred = self.run_case()["prediction"]
+        self.assertEqual(pred["resume_basis"], [{"line": 7, "quote": "통계 지표 설계"}])
+        self.assertEqual(pred["resume_comparison"]["automation"]["line"], 6)
+        for bad in (0, 3, 99, True):
+            self.review["resume_lines"]["data_engineer"] = bad
+            pred = self.run_case()["prediction"]
+            self.assertNotIn("resume_basis", pred)
+            self.assertIn("근거가 부족", pred["resume_basis_note"])
+            self.assertEqual(pred["recommendation"], app.UNKNOWN)
+
+    def test_compare_duties_no_match_or_only_one_supported(self):
+        lines = ["프로그램 검증", "반복 요청 자동화"]
+        tasks = {i: dict(line=i, quote=s, group="duties") for i, s in enumerate(lines, 1)}
+        result = dict(role="개발자", decision="검토 후 지원")
+        versions = {r: {"summary": ["소개"]} for r in app.ROLES}
+        answer = dict(automation={"line": 2, "fit": "관련"},
+                      data_engineer={"line": 1, "fit": "없음"}, choice="data_engineer")
+        app.compare_duties(lambda *args: answer, result, lines, tasks, self.review, versions)
+        self.assertEqual(result["recommendation"], "automation")
+        self.assertEqual(result["resume_basis"][0]["line"], 2)
+        answer["automation"]["fit"] = "직접"
+        lines[1] = tasks[2]["quote"] = "영업 문서 작성"
+        app.apply_resume(result, lines, tasks, self.review, versions, answer)
+        self.assertEqual(result["recommendation"], app.UNKNOWN)
+        self.assertNotIn("resume_basis", result)
+
+    def test_submission_notice_is_not_a_job_description(self):
+        result = dict(role="공개채용", decision="검토 후 지원")
+        tasks = {"a": dict(group="required", quote="정규직", line=1),
+                 "b": dict(group="required", quote="포트폴리오 제출 필수", line=2)}
+        app.apply_resume(result, ["정규직", "포트폴리오 제출 필수"], tasks, self.review, {})
+        self.assertEqual(result["decision"], "보류")
+        self.assertEqual(result["recommendation"], app.UNKNOWN)
+
+    def test_keep_wrapped_duty_but_not_next_bullet(self):
+        for continuation, expected in [("통한 이슈 해결", [1, 2]), ("ㆍ별도 업무", [1])]:
+            lines = ["기술적 원인 분석을", continuation]
+            tasks = {i: dict(line=i, quote=s, group="duties") for i, s in enumerate(lines, 1)}
+            result = dict(role="개발자", decision="검토 후 지원")
+            self.review["resume_lines"] = {"data_engineer": 1}
+            app.apply_resume(result, lines, tasks, self.review, app.catalog(self.profiles)[1])
+            self.assertEqual([item["line"] for item in result["resume_basis"]], expected)
+
+    def test_no_duty_does_not_use_qualification(self):
+        self.review["resume_lines"] = {"automation": 0, "data_engineer": 3}
+        pred = self.run_case()["prediction"]
+        self.assertFalse(pred["resume_comparison"])
+        self.assertIn("저장 본문", pred["resume_basis_note"])
+
+    def test_recover_duties_and_labeled_requirements(self):
+        lines = ["주요업무", "[서버 구축, 운영]", "- 서버 설치", "[네트워크]", "- 장애 대응",
+                 "자격요건", "필수 요건: 운전면허 보유", "우대 요건: 고객사 대응 경험"]
+        posting = dict(required=[], preferred=[], additional=[], duties=[])
+        app.restore_explicit_sections(posting, lines)
+        self.assertEqual([r["line"] for r in posting["duties"]], [3, 5])
+        self.assertEqual(posting["required"][0]["line"], 7)
+        self.assertEqual(posting["preferred"][0]["line"], 8)
+
+    def test_recover_plain_text_and_flat_table(self):
+        lines = ["주요업무", "사업계획 수립 및 제안서 작성", "업 무 : 에이전트 설계",
+                 "담당업무", "테크스택", "우대사항", "인원", "엔지니어", "- 서버 운영"]
+        row = {"line": 9, "parts": [lines[-1]]}
+        posting = dict(required=[row], preferred=[], additional=[], duties=[row])
+        app.restore_explicit_sections(posting, lines)
+        self.assertEqual({t["line"] for t in posting["duties"]}, {2, 3, 9})
+        self.assertFalse(posting["required"])
+
+    def test_platform_design_with_operations(self):
+        versions = {role: {"summary": ["소개"]} for role in app.ROLES}
+        tasks = {"a": dict(group="duties", quote="데이터 플랫폼 아키텍처를 설계", line=1),
+                 "b": dict(group="duties", quote="장애 진단", line=2)}
+        self.assertEqual(app.select_resume("Data Engineer", tasks, versions, "automation"),
+                         ("data_engineer", [1]))
+
+    def test_different_domains_never_establish_performed_work(self):
+        for duty, unrelated in [
+            ("게임기반 미디어아트 구현", "의료영상 모델 연구"),
+            ("신규 출시 및 기출시 전 기기 대상", "정책 데이터 파이프라인 개발"),
+            ("구매, 계약, 자산관리, 임대차 관리", "공공기관 데이터 연동"),
+            ("멀티뷰 3D 복원 파이프라인 고도화", "서비스 DB 적재 파이프라인 운영"),
+        ]:
+            task = {"group": "duties", "part": duty, "quote": duty}
+            with self.subTest(duty=duty):
+                self.assertTrue(app.evidence_checks.work_gap(task, [unrelated]))
+        task = {"group": "duties", "part": "멀티뷰 3D 복원 파이프라인 고도화"}
+        self.assertTrue(app.evidence_checks.work_gap(task, ["멀티뷰 데이터", "서버 개발"]))
+        self.assertIsNone(app.evidence_checks.work_gap(task, ["멀티뷰 관절 추론 모델 개발"]))
+
+    def test_comparison_preserves_common_and_distinct_content(self):
+        profiles = {r: {"projects": [{"text": "공통 연구"}],
+                        "motivation": [{"text": r}], "experience": [{"text": "인턴"}]}
+                    for r in app.ROLES}
+        payload = app.comparison_profiles(profiles)
+        self.assertEqual(payload["common"], {"projects": ["공통 연구"], "experience": ["인턴"]})
+        for r in app.ROLES:
+            self.assertEqual(payload["differences"][r], {"motivation": [r]})
+
+    def test_semantic_scope_and_specific_motivation(self):
+        versions = {"automation": {"motivation": ["의료 영상 연구"]},
+                    "data_engineer": {"motivation": ["MRI 영상 전처리 실험"]}}
+        self.assertEqual(app.related_work("서버 프로그램의 성능 향상을 위한 최적화 작업", versions), "automation")
+        self.assertEqual(app.related_work("고객 업무와 사용자 경험을 면밀히 분석하고 AI로 해결할 과제를 도출", versions), "automation")
+        self.assertEqual(app.related_work("의료기기 관련 영상 처리 연구", versions), "data_engineer")
+        self.assertIsNone(app.related_work("서버 구성. 영업 절차 최적화", versions))
+        self.assertIsNone(app.related_work("의료기기 관련 영상 처리 연구", {}))
+
+    def test_work_in_qualification_stays_out_of_duty_quotes(self):
+        lines = ["담당업무", "- 고객 미팅", "경력사항", "- 고객사 및 내부 개발 인력 간",
+                 "프로젝트 커뮤니케이션 및 검수 일정 조율 가능자", "근무조건", "- 연봉 협의"]
+        p = dict(duties=[dict(line=2, parts=[lines[1]])], required=[], preferred=[], additional=[])
+        context = app.work_context(p, lines)
+        self.assertEqual(context[4], [4, 5])
+        self.assertEqual([t["line"] for t in p["required"]], [4])
+        self.assertEqual([t["line"] for t in p["duties"]], [2])
+
+    def test_technology_and_action_must_be_supported(self):
+        task = dict(group="duties", part="Python 및 SQL 처리", tool_groups=[["python"], ["sql"]])
+        self.assertTrue(app.evidence_checks.work_gap(task, ["Python 처리", "SQL 처리"]))
+        self.assertIsNone(app.evidence_checks.work_gap(task, ["Python에서 SQL 처리"]))
+        task = dict(group="duties", part="신호 처리 연구", quote="의료기기 영상 처리 및 신호 처리 연구")
+        self.assertTrue(app.evidence_checks.work_gap(task, ["MRI 영상 연구"]))
+        task["part"] = "의료기기 영상 처리"
+        self.assertIsNone(app.evidence_checks.work_gap(task, ["MRI 영상 연구"]))
+
     def test_source_review_before_generation(self):
         with patch.object(app, "generate") as model:
             for detail, reason in [
@@ -90,6 +221,53 @@ class PostingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "automation.pdf"):
                     app.load_profile(kind)
 
+    def test_resume_choice_uses_title_and_real_duties(self):
+        versions = {role: {"summary": [role]} for role in app.ROLES}
+        for title, work, expected in [
+            ("Data Engineer", "품질 검증과 데이터 전처리 자동화", "data_engineer"),
+            ("기술지원", "서버 이중화 구축과 장애 처리", "automation"),
+            ("엔지니어", "고객사 시스템 유지보수", "automation"),
+            ("개발자", "오류 진단 및 성능 개선", "automation"),
+        ]:
+            rows = {"a": dict(group="duties", quote=work, line=3),
+                    "b": dict(group="preferred", quote="데이터 수집과 장애 분석", line=4)}
+            for choice in (*app.ROLES, app.UNKNOWN):
+                self.assertEqual(app.select_resume(title, rows, versions, choice), (expected, [3]))
+        rows["b"]["group"] = "duties"
+        self.assertEqual(app.select_resume("개발자", rows, versions, app.UNKNOWN), (app.UNKNOWN, []))
+        self.assertEqual(app.select_resume("Data Engineer", {}, versions, "automation"), ("automation", []))
+
+    def test_shared_pipeline_duty_does_not_override_evaluation_role(self):
+        versions = {role: {"summary": [role]} for role in app.ROLES}
+        rows = {"a": dict(group="duties", quote="AI 모델의 성능 평가", line=4),
+                "b": dict(group="duties", quote="데이터 파이프라인 구축", line=5)}
+        rows["c"] = rows["b"].copy()
+        self.assertEqual(app.select_resume("Agent Evaluation Specialist", rows, versions, "data_engineer"),
+                         ("automation", [4]))
+        self.assertEqual(app.select_resume("데이터 엔지니어", rows, versions, "automation"),
+                         ("data_engineer", [5]))
+
+    def test_role_label_and_raw_choice_are_preserved_separately(self):
+        self.job["role"] = "데이터 엔지니어"
+        self.job["manual"]["resume"] = "data_engineer"
+        self.job["text"] += "\n경력무관(신입포함)\n데이터 정제 및 적재"
+        self.posting["role"] = 6
+        self.posting["duties"] = [{"line": 7, "parts": ["데이터 정제 및 적재"]}]
+        for role in app.ROLES:
+            self.profiles[role]["summary"] = [{"text": role, "pages": [1]}]
+        self.review["recommendation"] = "automation"
+        self.match["L7_1"] = {"ids": [], "level": "확인 필요"}
+        self.review["levels"]["L7_1"] = "확인 필요"
+        report = self.run_case()
+        pred = report["prediction"]
+        self.assertEqual(report["raw_extraction"]["role"], 6)
+        self.assertEqual(report["raw_review"]["recommendation"], "automation")
+        self.assertEqual(pred["role"], "데이터 엔지니어")
+        self.assertEqual(pred["recommendation"], "data_engineer")
+        self.assertIn("추천 문서: 데이터 엔지니어", pred["reason"])
+        self.assertEqual(pred["resume_basis"], [{"line": 7, "quote": "데이터 정제 및 적재"}])
+        self.assertTrue(report["comparison"]["same_resume"])
+
     def test_saved_evidence_and_independent_prediction(self):
         report = self.run_case()
         self.assertEqual(report["prediction"]["deadline"], "상시 채용")
@@ -105,10 +283,72 @@ class PostingTests(unittest.TestCase):
         result = report["prediction"]
         row, = result["education_checks"]
         self.assertEqual(row["final"], "미충족")
-        self.assertEqual(result["decision"], "검토 후 지원")
+        self.assertEqual(result["decision"], "비추천")
         self.assertIn("석사", result["checks"])
         ref, = row["ids"]
         self.assertEqual(report["evidence"]["references"][str(ref)]["text"], "4년제 대학교 졸업")
+
+    def test_required_stack_can_hold_a_positive_review_but_preference_cannot(self):
+        self.assertEqual(self.run_case()["prediction"]["decision"], "지원")
+        self.job["text"] = self.job["text"].replace("우대: Spark", "필수: C++ 및 Unreal Engine")
+        self.posting["preferred"] = []
+        self.posting["required"].append({"line": 4, "parts": ["C++ 및 Unreal Engine"]})
+        report = self.run_case()
+        self.assertEqual(report["prediction"]["decision"], "보류")
+        self.assertEqual(report["evidence"]["conditions"]["L4_1"]["missing_required_skill"],
+                         [["c++"], ["unreal engine"]])
+
+    def test_optional_experience_embedded_in_qualifications(self):
+        self.job["text"] += "\n자격요건\n- Kotlin 개발 경험이 있으면 좋아요."
+        self.match["L7_1"] = {"ids": [], "level": "확인 필요"}
+        self.review["levels"]["L7_1"] = "확인 필요"
+        report = self.run_case()
+        self.assertEqual(report["evidence"]["conditions"]["L7_1"]["group"], "preferred")
+        self.assertEqual(report["prediction"]["decision"], "지원")
+
+    def test_numbered_requirements_and_unmarked_sentences(self):
+        self.job["text"] += "\n필요요건\n1. MongoDB 데이터 모델링\n서버 개발 역량을 갖추신 분입니다.\n우대사항\n1) 분산 처리\n근무조건\n1. 주 5일"
+        for key in ["L7_1", "L8_1", "L10_1"]:
+            self.match[key] = {"ids": [2], "level": "충족"}
+            self.review["levels"][key] = "충족"
+        report = self.run_case()
+        self.assertEqual(report["restored_lines"], [7, 8, 10])
+        rows = report["evidence"]["conditions"]
+        self.assertEqual([rows[k]["group"] for k in ("L7_1", "L8_1", "L10_1")],
+                         ["required", "required", "preferred"])
+        self.assertEqual(report["prediction"]["decision"], "보류")
+
+    def test_mixed_omission_preserves_both_sections(self):
+        self.job["text"] += "\n자격요건\n- 학사 이상(석사 우대)"
+        for key in ["L7_1", "L7_2"]:
+            self.match[key] = {"ids": [], "level": "확인 필요"}
+            self.review["levels"][key] = "확인 필요"
+        report = self.run_case()
+        rows = report["evidence"]["conditions"]
+        self.assertEqual(rows["L7_1"]["group"], "required")
+        self.assertEqual(rows["L7_2"]["group"], "preferred")
+
+    def test_required_domain_needs_more_than_sql(self):
+        self.job["text"] = self.job["text"].replace("우대: Spark", "필수: 기업신용평가 모형 개발 경험")
+        self.posting["preferred"] = []
+        self.posting["required"].append({"line": 4, "parts": ["기업신용평가 모형 개발 경험"]})
+        self.match["L4_1"] = {"ids": [2], "level": "충족"}
+        self.review["levels"]["L4_1"] = "충족"
+        report = self.run_case()
+        self.assertEqual(report["prediction"]["decision"], "보류")
+        self.assertEqual(report["prediction"]["levels"]["L4_1"], "확인 필요")
+        self.profiles["data_engineer"]["projects"][0]["text"] = "기업신용평가 모형 개발 경험, SQL 쿼리 작성"
+        self.assertEqual(self.run_case()["prediction"]["decision"], "지원")
+
+    def test_skipped_bullet_reaches_matching_without_mutating_raw_extraction(self):
+        self.job["text"] += "\n자격요건\n- SQL 쿼리 작성\n우대사항\n- 고용형태 : 정규직"
+        self.match["L7_1"] = {"ids": [2], "level": "충족"}
+        self.review["levels"]["L7_1"] = "충족"
+        report = self.run_case()
+        self.assertEqual(report["restored_lines"], [7])
+        self.assertEqual(len(report["raw_extraction"]["required"]), 1)
+        self.assertFalse(report["prediction"]["unassessed"])
+        self.assertEqual(report["evidence"]["conditions"]["L7_1"]["group"], "required")
 
     def test_unsupported_search_work_blocks_unconditional_support(self):
         self.job["text"] = self.job["text"].replace("SQL", "RAG 검색 성능 개선")

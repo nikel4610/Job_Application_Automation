@@ -40,7 +40,7 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(task["final"], "충족")
 
     def test_separate_entry_and_experienced_requirements(self):
-        rows = [{"text": "총 경력 1년 9개월", "sources": [{"section": "total_experience"}]}]
+        rows = [{"text": "총 경력 1년 2개월", "sources": [{"section": "total_experience"}]}]
         senior = ["[경력]", "- 기술지원 관련 10년 이상~15년 이하 경력자"]
         junior = ["[신입]", "- 초대졸 이상"]
         for tracks in (junior + senior, senior + junior):
@@ -110,6 +110,68 @@ class ReviewTests(unittest.TestCase):
         task["level"] = "부분 충족"
         policy.triage(task)
         self.assertTrue(task["review_needed"])
+
+    def test_minimum_and_alternatives(self):
+        rows = [{"text": "총 경력 1년 2개월", "sources": [{"section": "total_experience"}]}]
+        for lines, months in [
+            (["경력 2~7년"], 24), (["4년 이상의 데이터 수집 경험"], 48),
+            (["ㆍ2년 이상의 영업부터", "계약 체결까지 경력이 필요"], 24),
+            (["개발 실무 경력 3년 이상 (신입 제외)"], 36),
+            (["경력 2~8년", "관련 경력 2년 이상", "운영 경험 2년 이상 또는 이에 준하는 역량"], 24),
+        ]:
+            check, = policy.seniority(lines, rows)
+            self.assertFalse(check["exception"], lines)
+            self.assertEqual(check["minimum_months"], months)
+        for detail in ["2~4년 내외의 개발 경력 또는 이에 준하는 역량", "신입 또는 관련 경력 5년 이하"]:
+            self.assertTrue(policy.seniority(["경력 2~4년", detail], rows)[0]["exception"])
+        self.assertFalse(policy.seniority(["신입·경력 3~7년", "우대사항", "경력 4년 이상"], rows))
+
+    def test_degree_alternative_and_preference(self):
+        entries = [{"text": "학사 졸업", "sources": [{"section": "education"}]}]
+        for lines in [["학력", "석사 이상", "석사 또는 동등한 실무 경력"], ["우대사항", "석사 이상"]]:
+            checks = policy.education_checks(lines, entries)
+            self.assertTrue(checks)
+            self.assertNotEqual(policy.application_opinion("지원", {}, [], {}, checks), "비추천")
+
+    def test_voice_ui_is_not_speech_data_processing(self):
+        part = "대규모 음성 데이터 처리 경험"
+        for evidence, expected in [("음성 안내 앱 개발", "확인 필요"), (part, "충족")]:
+            task = condition(part, ids=[1])
+            policy.check_context(task, [entry(evidence, "app")])
+            self.assertEqual(task["final"], expected)
+
+    def test_junior_review_requires_related_evidence(self):
+        for part, junior, related, expected in [
+            ("ABAP 개발의 기본 개념 이해", "신입", True, "검토 후 지원"),
+            ("리눅스 기본 명령 사용 가능", "경력 무관", True, "검토 후 지원"),
+            ("AI, MCP, Kubernetes 사용 경험", "신입", True, "검토 후 지원"),
+            ("MCP, Kubernetes 사용 경험", "신입", True, "보류"),
+            ("기본 개념과 실무 개발 경험", "신입", True, "보류"),
+            ("ABAP 기본 개념 이해", "경력무관(신입 제외)", True, "보류"),
+            ("ABAP 기본 개념 이해", "신입", False, "보류"),
+            ("교육 이수자", "신입", True, "보류"),
+        ]:
+            tasks = {"a": condition("오류 진단" if related else "학사", ids=[1]),
+                     "b": condition(part, ids=[1])}
+            tasks["b"].update(final="확인 필요", missing_required_skill=[["tool"]], line=2)
+            policy.review_entry_requirements(tasks, [junior, part], [entry("AI 오류 분석", "p")])
+            decision = policy.application_opinion("지원", tasks, [], {policy.REQUIRED: [part]})
+            self.assertEqual(decision, expected, part)
+            self.assertEqual(tasks["b"]["final"], "확인 필요")
+            self.assertEqual(policy.application_opinion("보류", tasks, [], {}), "보류")
+            self.assertEqual(policy.application_opinion("지원", tasks, [{"exception": False}], {}), "비추천")
+
+    def test_remote_server_load_is_not_backend_development(self):
+        for text, expected in [("수집 대상 서버 부하 대응", "확인 필요"), ("Python 서버 개발 및 운영", "충족")]:
+            row = condition("Python으로 서버를 개발하고 운영한 경험", ids=[1])
+            policy.check_context(row, [entry(text, "project")])
+            self.assertEqual(row["final"], expected)
+
+    def test_domain_evidence(self):
+        for part in ["신약개발 연구 경력", "신용평가 모형 개발 경험", "Monitoring, Logging, Tracing 구축 경험"]:
+            task = condition(part, ids=[1])
+            policy.check_context(task, [entry("데이터 수집 시스템 개발", "work")])
+            self.assertEqual(task["final"], "확인 필요")
 
     def test_tenure_is_only_an_upper_bound(self):
         rows = [{"text": "총 경력 2년 3개월", "sources": [{"section": "total_experience"}]}]

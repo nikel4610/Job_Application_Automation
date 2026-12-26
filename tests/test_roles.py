@@ -64,6 +64,24 @@ class PositionTests(unittest.TestCase):
             pred = engine.analyze_roles(source, parts, {}, None, None)["prediction"]
         self.assertEqual(pred["decision"], "보류")
         self.assertTrue(all("상세 링크" in r["hold_reason"] for r in pred["roles"]))
+        output["prediction"]["decision"] = "비추천"
+        with patch.object(engine, "analyze_single", side_effect=lambda *args: json.loads(json.dumps(output))):
+            roles = engine.analyze_roles(source, parts, {}, None, None)["prediction"]["roles"]
+            self.assertTrue(all(r["decision"] == "보류" for r in roles))
+            output["prediction"]["tenure_checks"] = [{"exception": False}]
+            roles = engine.analyze_roles(source, parts, {}, None, None)["prediction"]["roles"]
+            self.assertTrue(all(r["decision"] == "비추천" and "hold_reason" not in r for r in roles))
+
+    def test_stack_table_preserves_column_and_explicit_requirement(self):
+        source = self.root / "stack.html"
+        source.write_text(
+            '<div class="user_content"><table><tr><th>담당업무</th><th>기술 스택</th><th>우대사항</th></tr>'
+            '<tr><td>서버 운영</td><td>가상화<br>Linux 필수</td><td>기사</td></tr></table></div>', encoding="utf8")
+        lines = ["회사", "담당업무", "기술 스택", "우대사항", "서버 운영", "가상화", "Linux 필수", "기사"]
+        self.assertEqual(engine.stack_columns(lines, [source]),
+                         {5: "duties", 6: "additional", 7: "required", 8: "preferred"})
+        self.assertEqual(engine.stack_columns(lines[:-1], [source]), {})
+        self.assertEqual(engine.stack_columns(lines + lines, [source]), {})
 
     def test_saved_table_must_match_revision(self):
         source = self.root / "table.html"
