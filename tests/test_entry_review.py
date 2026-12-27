@@ -10,6 +10,39 @@ def row(part, group="required", level="충족", **extra):
 
 
 class EntryReviewTests(unittest.TestCase):
+    def test_recovered_junior_sections_must_be_complete(self):
+        lines = ["회사", "개발", "담당업무", "백엔드 개발 및 유지보수", "자격요건",
+                 "신입", "학력무관", "근무조건", "정규직"]
+        tasks = {"d": row(lines[3], "duties", line=4, related_work="오류 대응")}
+        self.assertTrue(app.verified_junior_body(lines, tasks, []))
+        for extra in ["경력 2년", "SQL 필수", "개발 경험자", "지원요건", "상세 링크"]:
+            self.assertFalse(app.verified_junior_body(lines + [extra], tasks, []))
+        self.assertFalse(app.verified_junior_body(lines[:4] + ["추가 업무"] + lines[4:], tasks, []))
+        self.assertFalse(app.verified_junior_body(lines, tasks, [dict(group="required", final="미충족")]))
+
+    def test_future_training_does_not_cover_missing_prerequisites(self):
+        task = row("서버 및 네트워크 기초 역량을 갖추고 시스템을 습득할 수 있는 분",
+                   level="부분 충족", experience_ids=["a"], flags=[], line=1)
+        policy.review_capabilities({"t": task}, [], [{"text": "서버 운영"}], {})
+        self.assertIn("missing_knowledge", task)
+        self.assertNotIn("capability", task)
+
+    def test_graduation_permission_keeps_year_restrictions(self):
+        self.tasks.pop("certificate")
+        self.tasks["work"] = row("장애 대응", "duties", troubleshooting_refs=[1])
+        proof = [dict(group="required", final="충족")]
+        self.tasks["year"] = row("27년도 졸업예정 가능", level="확인 필요")
+        self.assertEqual(self.decide(education=proof), "검토 후 지원")
+        self.tasks["year"]["part"] = "27년도 졸업예정자만 가능"
+        self.assertEqual(self.decide(education=proof), "보류")
+
+    def test_resume_signals_require_a_work_action(self):
+        for line, expected in [("SQL Tuning 수행", "data_engineer"), ("로그 기반 이슈 추적", "automation"),
+                               ("만족도 집계 및 보고서 작성", "data_engineer"),
+                               ("AI 도구를 활용해 반복 업무 효율화", "automation"),
+                               ("SQL 기초", None), ("로그 확인", None)]:
+            self.assertEqual(app.related_work(line, {}), expected)
+
     def test_document_processing_and_agent_environment(self):
         versions = {role: {"summary": ["소개"]} for role in app.ROLES}
         tasks = {n: dict(line=n, group="duties", quote=q) for n, q in enumerate(

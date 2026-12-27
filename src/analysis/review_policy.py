@@ -195,9 +195,9 @@ def requirement_kind(part):
     if re.search(r"동등|준하는", part):
         return "equivalent"
     past = re.search(r"경험|실적|해\s*본|실무|필수", part)
-    if past and re.search(r"리딩|주도|이끈|책임|총괄", part):
+    if past and re.search(r"리딩|주도|이끈|이끌어\s*본|책임|총괄", part):
         return "ownership"
-    if past and re.search(r"설계|구축|운영|배포|개발|구현|수행|적용|실무", part):
+    if past and re.search(r"설계|구축|운영|배포|개발|구현|수행|적용|실무|모델.{0,40}(?:수정|학습)", part):
         return "delivery"
     if past and re.search(r"활용|사용", part):
         return "usage"
@@ -211,8 +211,15 @@ def work_actions(part):
     if requirement_kind(part) not in ("ownership", "delivery", "equivalent"):
         return []
     actions = []
-    if re.search("리딩|주도|이끈|총괄", part):
+    if re.search(r"리딩|주도|이끈|이끌어\s*본|총괄", part):
         actions.append(("주도", "리딩|주도|이끌|이끈|총괄|팀장"))
+        if re.search(r"프로세스|업무\s*개선", part):
+            actions.append(("업무 개선", r"프로세스|업무.{0,16}(?:개선|자동화)"))
+    if re.search(r"모델.{0,40}수정.{0,12}학습", part) and not re.search("또는|혹은", part):
+        actions.extend([("모델 수정", r"모델.{0,15}(?:수정|변경)|(?:레이어|계층|아키텍처).{0,12}변경"),
+                        ("모델 학습", r"모델.{0,20}학습|파인튜닝|fine.tun")])
+        if "오픈소스" in part:
+            actions.append(("공개 모델", r"오픈\s*소스|공개\s*모델|Hugging\s*Face"))
     if re.search(r"대규모.{0,16}배포", part):
         actions.extend([("규모", r"대규모|대용량|고트래픽"), ("배포", "배포|deploy")])
     if re.search(r"(?:Kubernetes|K8s|쿠버네티스).{0,15}운영", part, re.I):
@@ -702,6 +709,56 @@ def programming_alternative(row, entries, selected):
             return
 
 
+def check_major(row, entries, selected):
+    """Use school records for a standalone major, without asserting field equivalence."""
+    part = row["part"]
+    if not re.search(r"전공|학과", part) or re.search(
+            r"또는|혹은|무관|관계없이|경험|경력|자격증|보유|복수전공|석사|학사|박사|학위", part):
+        return
+    records = {i: e for i, e in enumerate(entries, 1) if "학과" in e["text"]
+               and any(s["section"] == "education" for s in e.get("sources", ()))}
+    if not records:
+        return
+    selected.update(records)
+    row.update(ids=list(records), experience_ids=[])
+    explicit = any(major in part or (major.endswith("공학") and "공학계열" in part)
+                   for e in records.values()
+                   for major in re.findall(r"([가-힣]{2,}학)과", e["text"]))
+    if not explicit and row["final"] == "충족":
+        row["final"] = "확인 필요"
+    if not explicit:
+        row["flags"].append("졸업 전공과 모집 분야의 관련성 직접 확인")
+
+
+def related_junior_work(tasks, entries, selected):
+    """Surface transferable work for review, without certifying the target environment."""
+    for row in tasks.values():
+        if row["group"] != "duties" or row.get("work_gap") or row["final"] == "미충족":
+            continue
+        for target, subject, action, reason in (
+            (r"서비스\s*기술\s*지원|백엔드\s*개발.{0,8}유지보수",
+             r"시스템|파이프라인", r"(?:오류|장애).{0,80}(?:대응|복구|수정|원인)",
+             "시스템 오류 대응 경험 · 해당 서비스 개발·지원 범위 확인"),
+            (r"소프트웨어.{0,10}테스트",
+             r"배포본|코드", r"누락.{0,20}검사|자동\s*테스트", "배포본 검사 경험 · 요구하는 테스트 방식 확인"),
+        ):
+            if not re.search(target, row["part"]):
+                continue
+            for i, entry in enumerate(entries, 1):
+                if not any(s["section"] in ("experience", "projects") for s in entry["sources"]):
+                    continue
+                projects = grouped_evidence({"ids": [i]}, entries)
+                matching = [key for key, t in projects.items() if re.search(subject, t) and re.search(action, t)]
+                if not matching:
+                    continue
+                if row["final"] == "충족" and any(re.search(target, entries[n-1]["text"]) for n in row["ids"]):
+                    break
+                selected[i] = entry
+                row.update(ids=[i], experience_ids=sorted(matching), final="부분 충족", related_work=reason)
+                row["flags"] = [flag for flag in row["flags"] if flag != "근거 없음"] + [reason]
+                break
+
+
 def review_capabilities(tasks, lines, entries, selected):
     """Separate evidence for a related skill from proof of the exact qualification."""
     for row in tasks.values():
@@ -718,6 +775,19 @@ def review_capabilities(tasks, lines, entries, selected):
         soft_skill = re.search(r"주도|이끌|리딩|협업", part) and not re.search(r"[A-Za-z]{2,}", part)
         learning = (re.search(r"기초|기본", part) and re.search(r"습득|학습", part)
                     and row["final"] == "부분 충족" and row.get("experience_ids"))
+        if (re.search(r"서버\s*(?:[·,]|및)\s*네트워크\s*(?:기초|기본)", part)
+                and not all(any(term in entries[i-1]["text"] for i in row["ids"])
+                            for term in ("서버", "네트워크"))):
+            learning = False
+            if row["final"] == "충족":
+                row["final"] = "확인 필요"
+            row["missing_knowledge"] = "서버·네트워크"
+            row["flags"].append("향후 학습과 별개로 서버·네트워크 기초 확인")
+        if re.fullmatch(r"[^,·/]+에\s*관심이\s*있는\s*분", part.strip(" -•ㆍ*")) and not re.search(
+                r"경험|필수|경력|이상|기초|보유|지식|능력", part):
+            row["personal_check"] = True
+            row["final"] = "확인 필요"
+            row["flags"].append("지원자 관심 여부 직접 확인")
         if ((soft_skill or learning) and re.search(r"할 수 있|하실 수 있|갈 수 있|가실 수 있|가능하", part)
                 and not re.search(r"해\s*본|경험|경력|실적|필수|이상|자격증|구축|개발", part)):
             row["capability"] = True
@@ -819,6 +889,12 @@ def entry_review_supported(mandatory, tasks, education, queue):
         part = row["part"].strip(" -•ㆍ*")
         if row.get("junior_track"):
             continue
+        if (verified_degree and re.search(r"학과\s*우대\s*\)?$", row.get("quote", ""))
+                and "학과" in part and "필수" not in row["quote"] and row["final"] == "확인 필요"):
+            continue
+        if verified_degree and re.fullmatch(
+                r"(?:\d{2,4}년도?\s*졸업\s*(?:및|또는)\s*)?\d{2,4}년도?\s*졸업\s*예정자?\s*(?:지원\s*)?가능", part):
+            continue
         if re.fullmatch(r"(?:경력(?:사항)?\s*[:：]\s*)?(?:신입|경력\s*무관(?:\s*\(신입\s*(?:지원\s*가능|포함)\))?)", part):
             continue
         if re.fullmatch(
@@ -859,6 +935,9 @@ def entry_review_supported(mandatory, tasks, education, queue):
         return True
     if verified_degree and any(t.get("troubleshooting_refs") for t in duties):
         return True
+    if (verified_degree and any(t.get("personal_check") and "관심" in t["part"] for t in mandatory)
+            and any(t.get("related_operations") or t.get("related_work") for t in duties)):
+        return True
     return any(t["final"] == "충족" and t.get("experience_ids") and not t.get("work_gap")
                and re.search(r"검수|정합성|분석|개발|구축|자동화|전처리|적재|수집|오류|설계|테스트|트러블슈팅", t["part"])
                for t in duties)
@@ -871,7 +950,7 @@ def fails_minimum(tenure, education):
 
 def open_qualification(text):
     return bool(re.fullmatch(
-        r"(?:경력(?:사항)?[:：]?)?(?:신입(?:지원가능|가능)?(?:[/·,]|및|또는)?(?:경력(?:직)?(?:\([년연]수무관\))?)?|"
+        r"모집분야[:：]신입|(?:경력(?:사항)?[:：]?)?(?:신입(?:지원가능|가능)?(?:[/·,]|및|또는)?(?:경력(?:직)?(?:\([년연]수무관\))?)?|"
         r"경력무관(?:\(신입(?:지원가능|포함)\))?)|학력[:：]?무관(?:,?졸업예정자지원가능)?|별도필수요건없음",
         re.sub(r"\s", "", text).strip("•ㆍ*-.")))
 

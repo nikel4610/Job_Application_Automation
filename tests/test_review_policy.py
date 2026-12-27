@@ -14,6 +14,43 @@ def condition(part, group="required", ids=(1, 2)):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_direct_ownership_and_model_changes_need_actual_work(self):
+        cases = [
+            ("오픈소스 모델을 직접 수정하고 학습한 경험", "수집 코드 수정, 모델 학습",
+             "오픈소스 모델 수정 후 모델 학습"),
+            ("업무 프로세스 개선을 이끌어 본 경험", "업무 자동화 참여", "업무 프로세스 개선 주도"),
+        ]
+        for part, indirect, direct in cases:
+            for text in (indirect, direct):
+                task = condition(part, ids=(1,))
+                policy.check_context(task, [entry(text, "a")])
+                self.assertEqual(task["final"] == "충족", text == direct, task)
+                decision = policy.application_opinion("지원", {"t": task}, [], {policy.REQUIRED: []})
+                self.assertEqual(decision, "지원" if text == direct else "보류")
+
+    def test_major_is_checked_against_education(self):
+        items = [dict(entry("등록 시스템 운영", "a"), sources=[dict(section="experience")]),
+                 dict(entry("기계공학과 졸업", "b"), sources=[dict(section="education")])]
+        for part, level in [("컴퓨터공학과 전공", "확인 필요"), ("공학계열 전공자", "충족")]:
+            task = condition(part, ids=(1,))
+            selected = {}
+            policy.check_major(task, items, selected)
+            self.assertEqual((task["ids"], task["final"], list(selected)), ([2], level, [2]))
+        task = condition("관련 학과 또는 개발 경험", ids=(1,))
+        policy.check_major(task, items, {})
+        self.assertEqual(task["ids"], [1])
+
+    def test_transferable_operations_requires_same_project(self):
+        task = condition("서비스 기술 지원", "duties", ())
+        task.update(final="확인 필요", flags=["근거 없음"])
+        def project(text):
+            return dict(entry(text, "a"), sources=[dict(section="experience")])
+        policy.related_junior_work({"t": task}, [project("시스템 운영")], {})
+        self.assertEqual(task["final"], "확인 필요")
+        policy.related_junior_work({"t": task}, [project("시스템 운영 및 오류 복구")], {})
+        self.assertEqual((task["ids"], task["final"]), ([1], "부분 충족"))
+        self.assertNotIn("근거 없음", task["flags"])
+
     def test_operations_transfer_is_partial_only(self):
         for part, level in [("인프라 운영 및 유지보수", "부분 충족"), ("IDC 서비스 관리", "확인 필요")]:
             task = condition(part, "duties", (1,))

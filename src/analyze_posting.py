@@ -321,6 +321,14 @@ def related_work(line, versions):
                    for clause in re.split(r"[.!?。;]", line))
     if has(r"AI\s*에이전트|AI Agent", "개발", "검증", "환경"):
         return "automation"
+    if (has("로그", "이슈|오류|장애", "추적|해결")
+            or has("AI 도구", "개발|테스트|반복 업무", "효율화|자동화")
+            or has("소프트웨어|테스트 케이스", "테스트|명세화|리뷰")):
+        return "automation"
+    if (has("집계", "대시보드|결과보고서|보고서 작성")
+            or has(r"SQL", r"튜닝|Tuning")
+            or has("데이터", "산출|비교 분석", "생성|로직")):
+        return "data_engineer"
     if has(r"의료기기|의료 영상|의료영상", r"영상 처리|영상 분석", r"연구|검증|개발"):
         detailed = [r for r in ROLES if any(re.search(r"MRI|CT 영상", text)
                     and re.search("실험|전처리", text) for text in versions.get(r, {}).get("motivation", []))]
@@ -468,6 +476,36 @@ def verified_nested_body(part, lines, tasks):
             and not any(re.search("필수|요건|지원자격|경력|학력|우대", s) for s in compact[end+4:]))
 
 
+def verified_junior_body(lines, tasks, education):
+    """Check every duty and qualification against a bounded single-position section."""
+    if not any(row.get("related_work") for row in tasks.values()) or any(
+            row["group"] == "additional" and not row.get("preparation") for row in tasks.values()):
+        return False
+    compact = [re.sub(r"[\s📋•ㆍ*-]", "", s) for s in lines]
+    work = [i for i, s in enumerate(compact) if s in ("주요업무", "담당업무")]
+    quals = [i for i, s in enumerate(compact) if s in ("자격요건", "지원자격")]
+    if len(work) != 1 or len(quals) != 1 or work[0] >= quals[0]:
+        return False
+    end = next((i for i, s in enumerate(compact) if s.endswith("근무조건")), None)
+    if not end or end <= quals[0]+1 or end+1 >= len(lines):
+        return False
+    if any(re.search(r"필수|지원조건|지원요건|경력\s*\d+\s*년|자격증(?!\s*취득\s*지원)|상세\s*링크|"
+                     r"경력자|보유자|경험자|자격조건|필요역량|지원대상", s) for s in compact):
+        return False
+    duty_lines = {t["line"] for t in tasks.values() if t["group"] == "duties"}
+    if duty_lines != set(range(work[0]+2, quals[0]+1)):
+        return False
+    block = compact[quals[0]+1:end]
+    if "우대사항" in block:
+        block = block[:block.index("우대사항")]
+    if not block or not all(policy.open_qualification(s) for s in block):
+        return False
+    return (any("신입" in s for s in block)
+            and not any(r["group"] == "required" and r["final"] != "충족" for r in education)
+            and (any("학력무관" in s for s in block)
+                 or any(r["group"] == "required" and r["final"] == "충족" for r in education)))
+
+
 def open_role_body(lines, tasks):
     # A missing required list is meaningful only between recognizable sections.
     section = None
@@ -514,6 +552,8 @@ def supported_duty(tasks, entries):
                 or not task.get("experience_ids") or task["final"] == "미충족"
                 or policy.open_qualification(task["part"]) or "우대" in task["quote"]):
             continue
+        if task.get("related_work"):
+            return task["related_work"]
         if task.get("related_operations"):
             return "시스템 운영·오류 대응 경험 (해당 장비 구축·유지보수는 확인 필요)"
         if task["final"] == "충족":
@@ -544,7 +584,12 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
             if refs:
                 selected.update({i: entries[i-1] for i in refs})
                 task.update(ids=refs, final="충족", flags=["학력 원문 대조"])
+    for task in tasks.values():
+        if task["group"] in ("required", "preferred"):
+            policy.check_major(task, entries, selected)
     policy.review_capabilities(tasks, lines, entries, selected)
+    if junior:
+        policy.related_junior_work(tasks, entries, selected)
     policy.review_entry_requirements(tasks, lines, entries, junior=junior)
     queue = policy.summarize(tasks, skipped, documents, tenure, lines, education)
     result = {
@@ -559,8 +604,8 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
     }
     complete = duty = None
     if all(policy.open_qualification(t["part"]) for t in tasks.values() if t["group"] == "required"):
-        complete = (not extraction_failed
-                    and not any(r["group"] != "notice" for r in skipped) and open_role_body(lines, tasks))
+        complete = (not any(r["group"] != "notice" for r in skipped) and open_role_body(lines, tasks)
+                    and (not extraction_failed or (junior and verified_junior_body(lines, tasks, education))))
         if complete and not any(t.get("table_column") for t in tasks.values()):
             duty = supported_duty(tasks, entries)
     result["decision"] = policy.application_opinion(
