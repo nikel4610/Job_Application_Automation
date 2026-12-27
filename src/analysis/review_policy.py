@@ -82,6 +82,18 @@ def linked_actions(part):
 
 def tool_work_actions(part):
     """Check explicit tool-use requirements after splitting, without changing model input."""
+    if not re.search(r"또는|혹은|동등|준하는|중 하나", part):
+        git = r"(?<![a-z])git(?:hub|lab)?(?![a-z])"
+        if re.search(git, part, re.I) and "협업" in part:
+            return [("Git", git), ("공동 작업", r"풀\s*리퀘스트|pull request|merge request|코드\s*리뷰|"
+                    r"(?<![a-z])(?:PR|MR)(?![a-z])|(?:팀원|동료|팀과).{0,20}(?:협업|공동 개발|브랜치|병합)|"
+                    r"git(?:hub|lab)?(?:으로|을 활용해| 기반)\s*협업")]
+        tool = re.search(r"(?<![a-z])(?:REST(?:ful)?\s*API|API|Docker|AWS|Linux|Airflow|Kafka|"
+                         r"Redis|PostgreSQL|MySQL|SQL|DB|Spark)(?![a-z])", part, re.I)
+        if tool and re.search(r"경험|실무|수행|필수|해\s*본", part):
+            actions = [(name, name) for name in ("설계", "운영") if name in part]
+            if actions and not re.search(r"배치|등의?\s", part):
+                return [("기술", r"(?<![a-z])" + re.escape(tool[0]) + r"(?![a-z])"), *actions]
     excel = r"(?<![a-z])excel(?![a-z])|엑셀"
     sheets = r"google\s*sheets?(?![a-z])|구글\s*(?:시트|스프레드시트)"
     tools = [pattern for pattern in (excel, sheets) if re.search(pattern, part, re.I)]
@@ -252,6 +264,17 @@ def check_context(task, entries):
             actions = list({**dict(actions), **dict(product)}.items())
     task["same_experience_required"] = bool(actions)
     part = task["part"]
+    if task["group"] == "duties" and not task.get("work_gap") and task["final"] != "미충족":
+        target = re.search(r"전산\s*시스템|인프라", part)
+        if target and "유지보수" in part and not any(target[0] in t for t in projects.values()):
+            related = any(re.search(r"시스템|파이프라인", t) and "운영" in t
+                          and re.search(r"오류|장애|복구", t) for t in projects.values())
+            task["related_operations"] = related
+            task["final"] = "부분 충족" if related else "확인 필요"
+            task["flags"].append("해당 시스템 구축·유지보수 근거 미확인")
+        if "IDC" in part and not any(re.search(r"IDC|데이터\s*센터", t, re.I) for t in projects.values()):
+            task["final"] = "확인 필요"
+            task["flags"].append("IDC 실무 근거 미확인")
     if task["final"] == "충족":
         texts = [entries[n - 1]["text"] for n in task["ids"]]
         issue = (
@@ -297,6 +320,12 @@ def check_context(task, entries):
                 task["final"] = "부분 충족"
     if not actions:
         return
+    if work:
+        # A skills heading such as “협업 환경” is not a project activity.
+        refs = [i for i in task["ids"] if not entries[i-1].get("sources") or any(
+            s["section"] not in ("skills", "qualifications", "training")
+            for s in entries[i-1]["sources"])]
+        projects = grouped_evidence({"ids": refs}, entries)
     coverage = {
         p: [label for label, pattern in actions if re.search(pattern, text, re.I)]
         for p, text in projects.items()
@@ -648,6 +677,31 @@ def preparation_only(text):
                 and not re.search(r"경험|경력\s*\d|경력자|보유|자격증|전공|프로젝트\s*수행|역량|가능자", text))
 
 
+def programming_alternative(row, entries, selected):
+    """A language project can prove basic programming only on an explicit OR branch."""
+    if not re.fullmatch(
+            r"[•ㆍ*\s-]*[A-Za-z][A-Za-z0-9+#]*\s*(?:또는|혹은|이나)\s*(?:일반\s*)?프로그래밍"
+            r"(?:\s*언어)?의?\s*(?:기본|기초)(?:\s*(?:개념|지식))?(?:을?\s*이해(?:하시는 분|하는 분)?)?[. ]*",
+            row["part"]):
+        return
+    for ref, entry in enumerate(entries, 1):
+        if not any(s["section"] in ("experience", "projects") for s in entry.get("sources", [])):
+            continue
+        for span in entry["spans"]:
+            text = entry["text"][span["start"]:span["end"]]
+            match = re.search(r"(?<![a-z])(?:python|파이썬|java(?:script)?|typescript|C\+\+|C#|kotlin|ruby|rust)"
+                              r"(?![a-z])(?:으로|로|을 활용|를 활용| 기반|\s)[^.\n]{0,45}?"
+                              r"(?:개발|구현|제작|자동화|코드 작성|스크립트 작성)", text, re.I)
+            if not match or re.search(r"예정|계획|학습 중|하지 않|한 적 없|경험 없", text[match.start():match.end()+8]):
+                continue
+            row.update(ids=[ref], final="충족", experience_ids=[span["experience"]],
+                       programming_evidence=match[0])
+            row["flags"] = [f for f in row["flags"] if f not in
+                            ("근거 없음", "모델 검토 보류", "기술 근거 미확인", "필수 기술 근거 미확인")]
+            selected[ref] = entry
+            return
+
+
 def review_capabilities(tasks, lines, entries, selected):
     """Separate evidence for a related skill from proof of the exact qualification."""
     for row in tasks.values():
@@ -659,6 +713,8 @@ def review_capabilities(tasks, lines, entries, selected):
             if row["final"] in ("확인 필요", "부분 충족"):
                 row["personal_check"] = True
                 row["flags"].append("병역·해외여행 등 개인 조건 직접 확인")
+        if row["final"] != "충족" and "프로그래밍" in part and part.strip() == row.get("quote", part).strip():
+            programming_alternative(row, entries, selected)
         soft_skill = re.search(r"주도|이끌|리딩|협업", part) and not re.search(r"[A-Za-z]{2,}", part)
         learning = (re.search(r"기초|기본", part) and re.search(r"습득|학습", part)
                     and row["final"] == "부분 충족" and row.get("experience_ids"))
@@ -709,7 +765,9 @@ def equivalent_development(mandatory):
     if not any(re.search("프로그래밍|코딩|개발 능력", r["part"]) for r in supported):
         return False
     return all(r in alternatives or (r["final"] == "충족" and r["ids"])
-               or (r.get("api_usage_refs") and r["final"] == "부분 충족") for r in mandatory)
+               or (r.get("api_usage_refs") and r["final"] == "부분 충족"
+                   and re.search("활용|호출|사용", r["part"]) and not re.search("이해|기초|기본", r["part"]))
+               for r in mandatory)
 
 
 def entry_allowed(lines):
@@ -811,12 +869,28 @@ def fails_minimum(tenure, education):
             or any(not row["exception"] for row in tenure))
 
 
-def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, entry_allowed=False):
+def open_qualification(text):
+    return bool(re.fullmatch(
+        r"(?:경력(?:사항)?[:：]?)?(?:신입(?:지원가능|가능)?(?:[/·,]|및|또는)?(?:경력(?:직)?(?:\([년연]수무관\))?)?|"
+        r"경력무관(?:\(신입(?:지원가능|포함)\))?)|학력[:：]?무관(?:,?졸업예정자지원가능)?|별도필수요건없음",
+        re.sub(r"\s", "", text).strip("•ㆍ*-.")))
+
+
+def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, entry_allowed=False,
+                        related_duty=None, source_complete=None):
     if fails_minimum(tenure, education):
         return "비추천"
     mandatory = [row for row in tasks.values() if row["group"] == "required"]
     complete = not any("추출 누락" in r.get("reasons", []) for r in queue.get(REQUIRED, [])
                        if isinstance(r, dict))
+    if all(open_qualification(r["part"]) for r in mandatory):
+        if (source_complete is False or not complete or tenure
+                or any(r["group"] == "required" and r["final"] != "충족" for r in education)):
+            return "보류"
+        if source_complete and related_duty:
+            return "검토 후 지원"
+        if mandatory:
+            return "보류"
     if (not mandatory and entry_allowed and complete and not tenure
             and any(t.get("table_column") == "additional" for t in tasks.values())
             and any(t.get("table_column") == "preferred" and t["final"] == "충족" and t["ids"]
@@ -824,6 +898,8 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
             and any(t.get("table_column") == "duties" and t["final"] == "충족"
                     and t.get("experience_ids") and not t.get("work_gap") for t in tasks.values())):
         return "검토 후 지원"
+    if not mandatory and source_complete:
+        return "보류"
     if (complete and not tenure and equivalent_development(mandatory)
             and any(t["group"] == "duties" and t.get("experience_ids") and t["final"] == "충족"
                     for t in tasks.values())
@@ -852,6 +928,8 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
         kind = row.get("requirement_kind") or requirement_kind(row["part"])
         if row["final"] != "충족" and (
             kind in ("usage", "delivery", "ownership", "equivalent")
+            or (not row.get("capability") and (kind == "knowledge" or row.get("tool_groups")
+                or re.search(r"(?i)(?<![a-z])(?:git|sql|api|python|java|abap|docker|linux)(?![a-z])", row["part"])))
             or (row.get("same_experience_required") and not row.get("supporting_experiences"))
         ):
             return "보류"

@@ -6,13 +6,45 @@ def heading(line):
     return re.sub("[^가-힣]", "", line)
 
 
+def duty_roles(lines, headings):
+    """Separate named roles with nested duty lists and a shared qualification section."""
+    starts = [i for i, h in enumerate(headings) if h in ("담당업무", "주요업무")]
+    if len(starts) != 1:
+        return []
+    start = starts[0]
+    end = next((i for i in range(start+1, len(lines))
+                if headings[i] in ("자격요건", "지원자격", "공통자격요건")), None)
+    if end is None:
+        return []
+    rows = []
+    for i in range(start+1, end):
+        match = re.fullmatch(r"[•ㆍ·]\s*([^-•ㆍ·:]{1,45}(?:엔지니어|개발자|분석가|디자이너))", lines[i])
+        if match:
+            rows.append((i, match[1]))
+        elif not rows or not re.match(r"^-\s*\S", lines[i]):
+            return []
+    if len(rows) < 2 or len({name for _, name in rows}) != len(rows):
+        return []
+    parts = []
+    for idx, (i, name) in enumerate(rows):
+        stop = rows[idx+1][0] if idx+1 < len(rows) else end
+        if stop <= i+1:
+            return []
+        text = [lines[0], name, *lines[2:start+1], *lines[i+1:stop], *lines[end:]]
+        parts.append(dict(role=name, start=i+1, end=stop, text="\n".join(text),
+                          nested_duties=True, linked_duties_only=False, detail_start=start+1,
+                          detail_end=len(text) - len(lines) + end))
+    return parts
+
+
 def needs_split(lines):
     headings = [heading(line) for line in lines]
     sections = "".join("D" if h in ("담당업무", "주요업무") else "Q"
                        if h in ("자격요건", "지원자격") else "" for h in headings)
     title = lines[1] if len(lines) > 1 else ""
     return bool(re.search(r"각\s*부문|부문별|직무별|(?<![가-힣])전\s*부문", title)
-                or sections.count("DQ") > 1 or headings.count("상세확인및지원하기") > 1)
+                or sections.count("DQ") > 1 or headings.count("상세확인및지원하기") > 1
+                or duty_roles(lines, headings))
 
 
 def stack_columns(lines, paths):
@@ -136,6 +168,9 @@ def role_rows(lines, headings, end):
 
 def split_roles(lines, paths=()):
     headings = [heading(line) for line in lines]
+    nested = duty_roles(lines, headings)
+    if nested:
+        return nested
     end = next((i for i in range(2, len(lines)) if headings[i] in (
         "근무조건", "근무환경", "전형절차", "채용절차", "공통사항", "접수기간및방법"
     ) or lines[i].startswith("마감일 ")), len(lines))

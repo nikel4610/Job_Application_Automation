@@ -14,6 +14,22 @@ def condition(part, group="required", ids=(1, 2)):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_operations_transfer_is_partial_only(self):
+        for part, level in [("인프라 운영 및 유지보수", "부분 충족"), ("IDC 서비스 관리", "확인 필요")]:
+            task = condition(part, "duties", (1,))
+            policy.check_context(task, [entry("시스템 운영 및 오류 복구", "a")])
+            self.assertEqual(task["final"], level)
+
+    def test_specific_work_needs_more_than_license_or_loading(self):
+        for part, weak, direct in [
+            ("화물차 실운전 가능자", "1종 보통 운전면허", "화물차 운전 경험"),
+            ("복잡한 업무 규칙을 SQL로 구현", "MySQL 적재", "업무 규칙을 SQL로 구현"),
+        ]:
+            for text, expected in [(weak, "확인 필요"), (direct, "충족")]:
+                task = condition(part, ids=(1,))
+                policy.check_context(task, [entry(text, "a")])
+                self.assertEqual(task["final"], expected, task)
+
     def test_basic_knowledge_is_scoped_to_the_named_skill(self):
         from src.analysis.conditions import assess
         for skill, text, expected in [
@@ -24,6 +40,58 @@ class ReviewTests(unittest.TestCase):
             ("ABAP 기초", "Python 자동화", "확인 필요"),
         ]:
             self.assertEqual(assess(condition(skill), text, "충족"), expected, skill)
+
+    def test_unresolved_technical_requirement_blocks_positive_review(self):
+        for part in ("REST API 기본 이해", "LLM, RAG 등 생성형 AI 구조에 대한 이해",
+                     "Git 기반 협업 경험", "SQL 활용 가능"):
+            for level in ("부분 충족", "확인 필요"):
+                task = dict(condition(part), final=level)
+                tasks = {"degree": condition("학사"), "skill": task}
+                for junior in (False, True):
+                    self.assertEqual(policy.application_opinion("지원", tasks, [], {policy.REQUIRED: []},
+                                                              entry_allowed=junior), "보류", part)
+                task["group"] = "preferred"
+                self.assertEqual(policy.application_opinion("지원", tasks, [], {policy.REQUIRED: []}), "지원")
+
+    def test_named_tool_needs_the_requested_work(self):
+        for part, mention, action in [
+            ("Git 기반 협업 경험", "코드를 Git으로 관리", "팀원과 PR 코드 리뷰"),
+            ("REST API 설계 경험", "REST API 호출", "인터페이스 설계"),
+            ("Docker 운영 경험", "Docker 설치", "컨테이너 운영"),
+        ]:
+            for project, expected in [("other", "보류"), ("same", "지원")]:
+                task = condition(part)
+                policy.check_context(task, [entry(mention, "same"), entry(action, project)])
+                self.assertEqual(policy.application_opinion("지원", {"skill": task}, [], {policy.REQUIRED: []}),
+                                 expected, part)
+
+    def test_skills_list_alone_is_not_proof_of_team_work(self):
+        task = condition("Git 기반 협업 경험", ids=[1])
+        policy.check_context(task, [dict(entry("Git, PR, 코드 리뷰", "tools"), sources=[{"section": "skills"}])])
+        self.assertNotEqual(task["final"], "충족")
+
+    def test_programming_basics_require_explicit_alternative_and_project(self):
+        for part, matches in [
+            ("ABAP 기본 개념 이해", False),
+            ("ABAP 및 프로그래밍 언어의 기본 개념 이해", False),
+            ("ABAP 또는 프로그래밍 언어의 기본 개념을 이해하시는 분", True),
+            ("ABAP 또는 프로그래밍 기초", True),
+            ("ABAP 또는 프로그래밍 기초 및 SAP 운영 경험", False),
+        ]:
+            for section, text in [("skills", "Python"), ("projects", "Python 공부 예정"),
+                                  ("projects", "Python으로 프로그램 개발 예정"),
+                                  ("experience", "Python으로 검사 도구 개발")]:
+                task = dict(condition(part, ids=[]), final="확인 필요", flags=["근거 없음"])
+                selected = {}
+                evidence = dict(entry(text, "dev"), sources=[{"section": section}])
+                policy.review_capabilities({"t": task}, [part], [evidence], selected)
+                supported = matches and section == "experience"
+                self.assertEqual(task["final"] == "충족", supported, (part, text))
+                self.assertEqual(task["ids"], [1] if supported else [])
+                self.assertEqual(bool(selected), supported)
+                if supported:
+                    self.assertNotIn("근거 없음", task["flags"])
+                    self.assertEqual(task["experience_ids"], ["dev"])
 
     def test_product_outcomes_require_one_project(self):
         for part, first, second in [

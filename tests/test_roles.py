@@ -9,6 +9,35 @@ from src.analysis.roles import split_roles, recommendation_block
 
 
 class PositionTests(unittest.TestCase):
+    def test_nested_recovery_requires_complete_open_sections(self):
+        lines = ["회사", "채용", "경력", "경력무관(신입포함)", "학력", "학력무관",
+                 "근무형태", "정규직", "근무지역", "서울", "주요업무", "• 서버 엔지니어",
+                 "- 유지보수", "• 보안 엔지니어", "- 보안 점검", "자격요건", "경력 무관",
+                 "학력무관, 졸업 예정자 지원가능", "근무조건", "정규직"]
+        part = split_roles(lines)[0]
+        body = part["text"].splitlines()
+        tasks = {"a": dict(group="duties", line=12)}
+        self.assertTrue(engine.verified_nested_body(part, body, tasks))
+        self.assertFalse(engine.verified_nested_body(part, body, {}))
+        self.assertFalse(engine.verified_nested_body(part, body + ["자격증 필수"], tasks))
+        body[13] = "경력 3년"
+        self.assertFalse(engine.verified_nested_body(part, body, tasks))
+
+    def test_nested_positions_share_requirements_only(self):
+        lines = ["회사", "기술직", "주요업무", "• 서버 엔지니어", "- 서버 운영",
+                 "• 보안 엔지니어", "- 보안 점검", "자격요건", "- 학사", "근무조건", "정규직"]
+        parts = engine.role_parts({"text": "\n".join(lines)})
+        self.assertEqual([(p["start"], p["end"]) for p in parts], [(4, 5), (6, 7)])
+        for p in parts:
+            self.assertIn("- 학사", p["text"])
+            self.assertEqual(p["text"].splitlines()[p["detail_start"]-1:p["detail_end"]],
+                             ["주요업무", lines[p["end"]-1]])
+        self.assertNotIn("보안", parts[0]["text"])
+        self.assertNotIn("서버", parts[1]["text"])
+        for replacement in ("• 보안 점검", "• 서버 엔지니어"):
+            self.assertFalse(split_roles(lines[:5] + [replacement] + lines[6:]))
+        self.assertFalse(split_roles(lines[:4] + lines[5:]))
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(engine, "DATA", self.root))

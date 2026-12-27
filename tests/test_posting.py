@@ -39,6 +39,30 @@ class PostingTests(unittest.TestCase):
             self.assertEqual(list(model.call_args_list[0].args[1]), ["posting"])
             return json.loads(path.read_text(encoding="utf-8"))
 
+    def test_no_required_skill_needs_complete_body_and_work_evidence(self):
+        self.job["text"] = "가상상사\n데이터 엔지니어\n주요 업무\n데이터 수집·정제\n경력 무관\n학력 무관\n우대사항\nSQL 우대\n근무조건\n정규직"
+        self.posting.update(required=[], deadline=0, duties=[dict(line=4, parts=["데이터 수집·정제"])],
+                            preferred=[dict(line=8, parts=["SQL"])])
+        self.match = {"L4_1": dict(ids=[2], level="확인 필요"), "L8_1": dict(ids=[2], level="충족")}
+        self.review.update(decision="보류", levels={k: v["level"] for k, v in self.match.items()})
+        project = self.profiles["data_engineer"]["projects"][0]
+        self.assertEqual(self.run_case()["prediction"]["decision"], "보류")
+        project["text"] = "SQL로 데이터 수집 및 정제 작업 수행"
+        result = self.run_case()["prediction"]
+        self.assertEqual(result["decision"], "검토 후 지원")
+        self.assertEqual(result["levels"]["L4_1"], "확인 필요")
+        self.assertIn("데이터 수집·정제", result["entry_review"])
+        body = self.job["text"]
+        self.job["text"] += "\n지원방법 온라인"
+        self.assertEqual(self.run_case()["prediction"]["decision"], "검토 후 지원")
+        for text in (body.split("근무조건")[0], body + "\n직무별 자격요건은 상세 링크 참조",
+                     body.replace("학력 무관", "자격요건"),
+                     body.replace("학력 무관", "자격요건: Python 개발 경험"),
+                     body.replace("경력 무관\n학력 무관", "자격요건\nPython 개발 경험")):
+            with self.subTest(text=text):
+                self.job["text"] = text
+                self.assertEqual(self.run_case()["prediction"]["decision"], "보류")
+
     def test_compare_resume_lines_only_uses_actual_duties(self):
         self.job["text"] += "\n요청 내역 분류\n통계 지표 설계"
         for n in (6, 7):

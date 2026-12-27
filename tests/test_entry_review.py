@@ -10,6 +10,15 @@ def row(part, group="required", level="충족", **extra):
 
 
 class EntryReviewTests(unittest.TestCase):
+    def test_document_processing_and_agent_environment(self):
+        versions = {role: {"summary": ["소개"]} for role in app.ROLES}
+        tasks = {n: dict(line=n, group="duties", quote=q) for n, q in enumerate(
+            ["에이전트 평가", "문서 데이터 전처리"], 1)}
+        self.assertEqual(app.select_resume("AI 엔지니어", tasks, versions, app.UNKNOWN),
+                         ("data_engineer", [2]))
+        self.assertEqual(app.related_work("AI 에이전트 개발과 검증 환경 구축", versions), "automation")
+        self.assertIsNone(app.related_work("AI 에이전트 개발", versions))
+
     def setUp(self):
         self.tasks = {
             "degree": row("초대졸 이상"),
@@ -94,6 +103,9 @@ class EntryReviewTests(unittest.TestCase):
         self.assertEqual(selected, {2: entries[1]})
         self.assertEqual(self.decide(junior=False), "검토 후 지원")
         self.assertEqual(self.decide(junior=False, tenure=[dict(exception=False)]), "비추천")
+        self.tasks["api"]["part"] = "REST API 및 백엔드 서비스에 대한 기본적인 이해"
+        self.assertEqual(self.decide(junior=False), "보류")
+        self.tasks["api"]["part"] = "REST API 활용 및 외부 시스템 연동 가능"
         self.tasks["other"] = row("서버 설계 실무", level="확인 필요")
         self.assertEqual(self.decide(junior=False), "보류")
 

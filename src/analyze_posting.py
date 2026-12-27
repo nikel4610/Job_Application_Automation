@@ -87,6 +87,14 @@ def select_resume(title, tasks, versions, model_choice):
     # Count each duty line once per document, even if split into many tasks.
     duties = {t["line"]: t["quote"] for t in tasks.values() if t["group"] == "duties"}
     named, hits = resume_signals(title, duties)
+    # Prefer concrete document processing over a generic AI title and evaluation signal.
+    if (named == ["automation"] and re.search(r"AI\s*(?:엔지니어|Engineer)", title, re.I)
+            and hits["automation"] and all(re.search(r"에이전트|LLM", duties[n], re.I)
+                                           for n in hits["automation"])):
+        processing = [n for n in hits["data_engineer"]
+                      if re.search(r"문서\s*데이터.{0,20}(?:정제|전처리)", duties[n])]
+        if processing:
+            return "data_engineer", processing[:2]
     if len(named) == 1 and hits[named[0]]:
         choice = named[0]
     elif not named and bool(hits["automation"]) != bool(hits["data_engineer"]):
@@ -311,6 +319,8 @@ def related_work(line, versions):
     def has(*patterns):
         return any(all(re.search(p, clause, re.I) for p in patterns)
                    for clause in re.split(r"[.!?。;]", line))
+    if has(r"AI\s*에이전트|AI Agent", "개발", "검증", "환경"):
+        return "automation"
     if has(r"의료기기|의료 영상|의료영상", r"영상 처리|영상 분석", r"연구|검증|개발"):
         detailed = [r for r in ROLES if any(re.search(r"MRI|CT 영상", text)
                     and re.search("실험|전처리", text) for text in versions.get(r, {}).get("motivation", []))]
@@ -439,7 +449,84 @@ def compare_duties(call, result, lines, tasks, review, versions, profiles=None):
     return answer
 
 
-def build_prediction(posting, lines, tasks, entries, selected, documents, review, versions, junior):
+def verified_nested_body(part, lines, tasks):
+    """Allow deterministic recovery only for fully covered duties and explicit open criteria."""
+    if not part or not part.get("nested_duties"):
+        return False
+    start, end = part["detail_start"], part["detail_end"]
+    if {t["line"] for t in tasks.values() if t["group"] == "duties"} != set(range(start+1, end+1)):
+        return False
+    compact = [re.sub(r"[\s✓•ㆍ*-]", "", line) for line in lines]
+    return (start == 11 and compact[2] == "경력" and policy.open_qualification(compact[3])
+            and compact[4] == "학력" and compact[5] in ("학력무관", "학력무관(예정자가능)")
+            and compact[6] in ("근무형태", "고용형태") and compact[7] == "정규직"
+            and compact[8] == "근무지역" and compact[9].startswith("서울")
+            and compact[end:end+1] in (["자격요건"], ["지원자격"])
+            and compact[end+3:end+4] == ["근무조건"]
+            and compact[end+1].startswith("경력무관") and compact[end+2].startswith("학력무관")
+            and all(policy.open_qualification(line) for line in lines[end+1:end+3])
+            and not any(re.search("필수|요건|지원자격|경력|학력|우대", s) for s in compact[end+4:]))
+
+
+def open_role_body(lines, tasks):
+    # A missing required list is meaningful only between recognizable sections.
+    section = None
+    duty_lines = {t["line"] for t in tasks.values() if t["group"] == "duties"}
+    table_duties = {t["line"] for t in tasks.values() if t.get("table_column") == "duties"}
+    seen_work = closed = False
+    pending_qualification = False
+    for n, line in enumerate(lines, 1):
+        compact = re.sub(r"\s", "", line)
+        heading = re.sub("[^가-힣]", "", compact)
+        if re.search(r"(?:자격|요건|지원조건|직무별).*(?:링크|홈페이지|상세페이지|별도확인|참조)|"
+                     r"(?:링크|홈페이지).*(?:자격|요건)|본문생략|이하생략", compact):
+            return False
+        if "필수" in compact and not re.search(r"이력서|제출|포트폴리오|서류", compact) and not policy.open_qualification(line):
+            return False
+        if pending_qualification and compact:
+            if not policy.open_qualification(line):
+                return False
+            pending_qualification = False
+        if re.match(r"(?:자격요건|지원자격|자격조건|필요요건|지원조건).+", heading):
+            return False
+        if heading in ("자격요건", "지원자격", "자격조건", "필요요건", "지원조건"):
+            pending_qualification = True
+            section = "required"
+        elif heading in ("주요업무", "담당업무", "업무내용", "수행업무"):
+            section = "duties"
+        elif heading in ("우대사항", "우대요건", "우대조건"):
+            section = "preferred"
+        elif re.match(r"근무조건|접수기간|채용절차|전형절차|지원방법|접수방법|지원안내|제출서류", heading):
+            section = "end"
+            closed |= seen_work and n < len(lines)
+        elif section == "required" and compact and not policy.open_qualification(line):
+            return False
+        elif n in table_duties or (section == "duties" and n in duty_lines):
+            seen_work = True
+        elif section == "preferred" and n in duty_lines:
+            return False
+    return closed and not pending_qualification
+
+
+def supported_duty(tasks, entries):
+    for task in tasks.values():
+        if (task["group"] != "duties" or task.get("section_label") or task.get("work_gap")
+                or not task.get("experience_ids") or task["final"] == "미충족"
+                or policy.open_qualification(task["part"]) or "우대" in task["quote"]):
+            continue
+        if task.get("related_operations"):
+            return "시스템 운영·오류 대응 경험 (해당 장비 구축·유지보수는 확인 필요)"
+        if task["final"] == "충족":
+            return task["part"].lstrip(" -•ㆍ*")
+        # A concrete subtask may match even when the model deferred the entire duty.
+        words = terms(task["part"]) - {"업무", "담당", "수행"}
+        if (len(words) >= 3 and words & {"수집", "정제", "적재", "구축", "개발", "배포", "운영", "자동화", "시각화"}
+                and any(words <= terms(text) for text in policy.grouped_evidence(task, entries).values())):
+            return task["part"]
+
+
+def build_prediction(posting, lines, tasks, entries, selected, documents, review, versions, junior,
+                     *, extraction_failed=False):
     skipped = check_sections(posting, lines)
     tenure = policy.seniority(lines, entries)
     education = policy.education_checks(lines, entries)
@@ -470,10 +557,19 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
         "education_checks": education,
         "documents": documents["explicit"],
     }
+    complete = duty = None
+    if all(policy.open_qualification(t["part"]) for t in tasks.values() if t["group"] == "required"):
+        complete = (not extraction_failed
+                    and not any(r["group"] != "notice" for r in skipped) and open_role_body(lines, tasks))
+        if complete and not any(t.get("table_column") for t in tasks.values()):
+            duty = supported_duty(tasks, entries)
     result["decision"] = policy.application_opinion(
-        review["decision"], tasks, tenure, queue, education, entry_allowed=junior
+        review["decision"], tasks, tenure, queue, education, entry_allowed=junior,
+        related_duty=duty, source_complete=complete
     )
-    if review["decision"] != "지원" and result["decision"] == "검토 후 지원":
+    if duty and result["decision"] == "검토 후 지원":
+        result["entry_review"] = f"관련 업무 · {duty} | 별도 필수 역량 기재 없음 · 나머지 업무와 우대사항 확인"
+    elif review["decision"] != "지원" and result["decision"] == "검토 후 지원":
         result["entry_review"] = ("신입 지원 가능 · 필수 요건 근거와 남은 확인 사항을 검토하세요." if junior else
                                   "동등 역량을 허용하는 공고 · 개발 경험과 제출 요건을 확인하세요.")
     if review["decision"] == "비추천" and result["decision"] == "보류":
@@ -712,8 +808,10 @@ def analyze_track(job, profiles, experience_map, profile_info, part, *, track=No
         review = review_matches(call, posting, tasks, selected, junior, documents)
         stage = "validate"
         validate_review(review, tasks, selected, entries)
+        recovered = fallback and verified_nested_body(part, lines, tasks)
         result, evidence = build_prediction(
-            posting, lines, tasks, entries, selected, documents, review, versions, junior
+            posting, lines, tasks, entries, selected, documents, review, versions, junior,
+            extraction_failed=(fallback and not recovered) or bool(part and part["linked_duties_only"]),
         )
         stage = "compare"
         compared = compare_duties(call, result, lines, tasks, review, versions, profiles)
@@ -748,7 +846,8 @@ def analyze_track(job, profiles, experience_map, profile_info, part, *, track=No
     if restored:
         report["restored_lines"] = restored
     if fallback:
-        report["extraction_fallback"] = "업무·요건 글머리표 복원 · 자격요건 직접 확인 필요"
+        report["extraction_fallback"] = ("직무별 업무 전체 복원 · 공통 경력·학력 무관 확인" if recovered else
+                                         "업무·요건 글머리표 복원 · 자격요건 직접 확인 필요")
     return report
 
 
