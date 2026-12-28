@@ -14,6 +14,46 @@ def condition(part, group="required", ids=(1, 2)):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_product_build_and_release_are_not_tool_setup(self):
+        for part, direct in [
+            ("AI 에이전트로 작동하는 제품을 만들어 본 경험", "AI 에이전트로 고객 제품 개발"),
+            ("소프트웨어를 직접 만들고 출시해 본 경험", "소프트웨어 직접 개발 및 출시")]:
+            for evidence, ok in [("AI 에이전트 지침 설계 및 설치", False), (direct, True)]:
+                task = condition(part, ids=(1,))
+                policy.check_context(task, [entry(evidence, "a")])
+                self.assertEqual(task["final"] == "충족", ok)
+
+    def test_interest_is_personal_but_not_a_skill_waiver(self):
+        for text, ok in [("지도 분야에 관심이 있으신 분", True),
+                         ("지도 개발 경험이 있고 지도 분야에 관심이 있으신 분", False)]:
+            t = condition(text, ids=())
+            policy.review_capabilities({"q": t}, [], [], {})
+            self.assertEqual(bool(t.get("personal_check")), ok)
+
+    def test_entry_with_supported_preference_and_degree(self):
+        required = [condition("신입 / 경력 3년 이상"), condition("대학교졸업(4년)이상")]
+        required[0]["final"] = "확인 필요"
+        tasks = {"d":condition("인프라 제안", "duties"), "p":condition("자격증: 국가기술기사", "preferred")}
+        tasks["d"]["final"] = "확인 필요"
+        tasks["p"]["verified_certificate"] = True
+        degree = [dict(group="required", final="충족")]
+        for extra, expected in [([],True), ([dict(condition("Linux 구축 경험"), final="확인 필요")],False)]:
+            self.assertEqual(policy.entry_review_supported(required+extra, tasks, degree, {policy.REQUIRED:[]}), expected)
+
+    def test_unspecified_language_proficiency(self):
+        task = condition("ㆍ언어 개발 능숙한자", ids=(1,))
+        policy.check_context(task, [entry("Python 데이터 수집", "data")])
+        self.assertEqual(task["final"], "확인 필요")
+
+    def test_ai_tool_interest_requires_usage_evidence(self):
+        row = condition("AI 서비스를 적극적으로 활용하고 새로운 기술에 관심이 많은 분", ids=())
+        row["final"] = "확인 필요"
+        policy.review_capabilities({"a": row}, [], [], {})
+        self.assertFalse(row.get("personal_check"))
+        example = dict(entry("Codex를 활용해 작업 지침 설계", "p"), sources=[{"section":"projects"}])
+        policy.review_capabilities({"a": row}, [], [example], {})
+        self.assertEqual((row["ids"], row["final"], row["personal_check"]), ([1], "부분 충족", True))
+
     def test_direct_ownership_and_model_changes_need_actual_work(self):
         cases = [
             ("오픈소스 모델을 직접 수정하고 학습한 경험", "수집 코드 수정, 모델 학습",
@@ -391,6 +431,10 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(task["final"], expected)
 
     def test_generic_api_not_llm_api(self):
+        for text, ok in [("날씨 API 조회", False), ("LLM API를 서비스에 붙여 운영", True)]:
+            task = condition("LLM API를 서비스에 붙여 실제로 작동시켜 본 경험")
+            policy.check_context(task, [entry(text, "shop"), entry("LLM 평가", "other")])
+            self.assertEqual(task["final"] == "충족", ok)
         task = condition("LLM API 활용")
         policy.check_context(task, [entry("날씨 API 조회", "shop"), entry("LLM 평가", "other")])
         self.assertEqual(task["final"], "부분 충족")
@@ -398,6 +442,9 @@ class ReviewTests(unittest.TestCase):
     def test_alternative_before_year_does_not_waive_minimum(self):
         rows = [{"text": "경력 총 1년", "sources": [{"section":"total_experience"}]}]
         self.assertFalse(policy.seniority(["개발 또는 설계 경력 5년 이상"], rows)[0]["exception"])
+        self.assertFalse(policy.seniority(["총 2년 이상의 개발, 운영 또는 구축 관련 실무를 경험하신 분"],
+                                          rows)[0]["exception"])
+        self.assertTrue(policy.seniority(["관련 경력 2년 이상 또는 이에 준하는 개발 경험"], rows)[0]["exception"])
 
     def test_tool_and_work_must_share_project(self):
         cases = [

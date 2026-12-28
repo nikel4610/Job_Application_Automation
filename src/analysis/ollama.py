@@ -82,6 +82,11 @@ def generate(stage, payload, schema, *, expanded=False):
             {"Content-Type": "application/json"},
         )
         response = conn.getresponse()
+        if response.status == 400 and not expanded:
+            error = response.read(2048).lower()
+            if b"prompt is longer than the context length" in error:
+                conn.close()
+                return generate(stage, payload, schema, expanded=True)
         if response.status != 200:
             raise RuntimeError(f"Ollama HTTP {response.status}")
         reply = json.load(response)

@@ -27,6 +27,8 @@ def missing_domain(part, texts):
 
 # Domain and performed action must occur in one experience, not just in a job title.
 WORK_SCOPE = (
+    (r"(?:유튜브|동?영상)\s*(?:영상\s*)?(?:제작|편집)", r"유튜브|동영상|영상\s*(?:콘텐츠|제작|편집)",
+     r"제작|편집", "영상 제작"),
     (r"게임|미디어아트|언리얼|유니티", r"게임|미디어아트|Unity|Unreal", r"개발|제작|구현|활용", "게임 개발"),
     (r"멀티뷰|관절 (?:추론|각도)|키포인트|역운동학|3D 복원", r"멀티뷰|키포인트|관절|3D 복원|triangulation", r"추론|복원|개발|추정", "자세 추정·3D 복원"),
     (r"AIoT|기출시|기기 대상|앱.{0,8}검증|SW 검증업무", r"앱|기기|AIoT|모바일|소프트웨어", r"시험|검증|테스트|QA", "앱·기기 검증"),

@@ -65,13 +65,19 @@ def resume_signals(title, duties):
         "data_engineer": (
             r"(?:DB|데이터베이스)\s*엔지니어|데이터\s*(?:엔지니어|플랫폼)|\bdata\s*(?:engineer(?:ing)?|system)\b",
             r"(?:데이터|data).{0,25}(?:수집|정제|전처리|적재|표준화|품질|파이프라인|pipeline|ingestion)"
-            r"|(?:DB|데이터베이스).{0,60}(?:패치|마이그레이션|튜닝)|데이터\s*플랫폼.{0,15}(?:설계|구축)|(?:수집|정제|표준화).{0,25}적재|마트를?\s*설계|\b(?:ETL|ELT)\b",
+            r"|(?:DB|데이터베이스).{0,60}(?:패치|마이그레이션|튜닝)|데이터\s*플랫폼.{0,15}(?:설계|구축)|(?:수집|정제|표준화).{0,25}적재|마트를?\s*설계|\b(?:ETL|ELT)\b"
+            r"|데이터\s*(?:추출|큐레이션|처리\s*파이프라인)|(?:대용량|대규모).{0,12}데이터\s*(?:생성|처리)"
+            r"|(?:실시간|Kafka|Redis Stream).{0,24}스트림.{0,12}(?:처리|관리|분석)"
+            r"|데이터\s*캐스팅.{0,16}(?:설계|구현|개발)",
         ),
         "automation": (
             r"AI\s*엔지니어|\bAI\s+Engineer\b|기술\s*지원|시스템\s*운영|인프라|솔루션\s*지원|업무\s*자동화|agent\s*evaluations?|에이전트\s*평가",
             r"(?:장애|오류).{0,20}(?:대응|분석|처리|진단|복구)|트러블슈팅|기술\s*지원|업무\s*자동화"
             r"|(?:인프라|시스템|서버|솔루션).{0,16}(?:운영|유지보수|설치|이중화)"
-            r"|(?:agent|에이전트|LLM|AI\s*모델).{0,24}(?:평가|검수)",
+            r"|(?:agent|에이전트|LLM|AI\s*모델).{0,24}(?:평가|검수)"
+            r"|테스트\s*자동화|코딩\s*에이전트.{0,30}(?:개발|활용)|\bSM\s*운영"
+            r"|(?:서버|시스템).{0,16}(?:관리\s*프로그램|관리.{0,8}모니터링)|관리\s*프로그램\s*개선"
+            r"|(?:IT\s*인프라|서버|server).{0,42}(?:기술\s*제안|솔루션\s*제안|인프라\s*제안)",
         ),
     }
     hits = {role: [n for n, quote in duties.items() if re.search(work, quote, re.I)]
@@ -85,8 +91,19 @@ def select_resume(title, tasks, versions, model_choice):
     if not all(versions.get(role, {}).get("summary") for role in ROLES):
         return model_choice, []
     # Count each duty line once per document, even if split into many tasks.
-    duties = {t["line"]: t["quote"] for t in tasks.values() if t["group"] == "duties"}
+    duties = {t["line"]: t.get("context", t["quote"]) for t in tasks.values() if t["group"] == "duties"}
     named, hits = resume_signals(title, duties)
+    # Only use a domain tie-break when one version actually describes the related work.
+    for domain, focus in (
+        (r"의료(?:용|기기|진|영상)[^.]{0,25}(?:개발|설계|화면|검증)|영상\s*(?:처리|분석)\s*(?:시스템|파이프라인)",
+         r"(?:MRI|CT 영상).{0,60}(?:실험|전처리|분할)"),
+        (r"테스트\s*자동화|테스트.{0,12}결함\s*관리", r"반복.{0,12}자동화"),
+    ):
+        rows = [n for n, line in duties.items() if re.search(domain, line)]
+        specific = [role for role in ROLES if any(re.search(focus, text)
+                    for text in versions[role].get("motivation", []))]
+        if rows and len(specific) == 1:
+            return specific[0], rows[:2]
     # Prefer concrete document processing over a generic AI title and evaluation signal.
     if (named == ["automation"] and re.search(r"AI\s*(?:엔지니어|Engineer)", title, re.I)
             and hits["automation"] and all(re.search(r"에이전트|LLM", duties[n], re.I)
@@ -616,6 +633,8 @@ def build_prediction(posting, lines, tasks, entries, selected, documents, review
         result["entry_review"] = f"관련 업무 · {duty} | 별도 필수 역량 기재 없음 · 나머지 업무와 우대사항 확인"
     elif review["decision"] != "지원" and result["decision"] == "검토 후 지원":
         result["entry_review"] = ("신입 지원 가능 · 필수 요건 근거와 남은 확인 사항을 검토하세요." if junior else
+                                  "경력 연수 무관 · 업무 근거와 개인 확인 사항을 검토하세요."
+                                  if any(re.search(r"경력\s*\(연수\s*무관\)", t["part"]) for t in tasks.values()) else
                                   "동등 역량을 허용하는 공고 · 개발 경험과 제출 요건을 확인하세요.")
     if review["decision"] == "비추천" and result["decision"] == "보류":
         result["hold_reason"] = "필수 요건에 연결된 실무 근거와 모델 비추천 의견이 달라 관련 경력 확인 필요"
@@ -815,11 +834,13 @@ def analyze_track(job, profiles, experience_map, profile_info, part, *, track=No
                 posting[target].append({"line": n, "parts": [lines[n-1]]})
                 restored.append(n)
         columns = stack_columns(lines, source_paths(job)) if not part and any(
-            re.fullmatch(r"(?:테크|기술)\s*스택", line) for line in lines) else {}
+            re.fullmatch(r"(?:테크|기술)\s*스택|근무\s*부서", line) for line in lines) else {}
         if columns:
             for group in (*GROUPS, "duties"):
                 posting[group] = [r for r in posting[group] if r["line"] not in columns]
             for n, group in columns.items():
+                if group == "department":
+                    continue
                 posting[group].append({"line": n, "parts": [lines[n-1]]})
         spans = work_context(posting, lines)
         tasks = split_conditions(posting, lines)

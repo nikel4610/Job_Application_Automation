@@ -93,7 +93,13 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closed"):
             sources.saramin_html(path)
 
+        path.write_text(page.format(text).replace("채용시 마감", "접수기간 및 방법 마감되었습니다."), encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "closed"):
+            sources.saramin_html(path)
+
     def test_employment_conflict(self):
+        self.assertFalse(sources.employment_conflict(
+            "개발자", "정규직", "고용 형태: 정규직(수습기간 3개월)\n근무 형태와 시간: 주 5일 출근"))
         for role, header, body in [
             ("계약직 개발자", "정규직", "고용형태: 정규직"),
             ("개발자", "정규직", "고용형태: 계약직"),

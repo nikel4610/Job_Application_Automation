@@ -197,7 +197,7 @@ def requirement_kind(part):
     past = re.search(r"경험|실적|해\s*본|실무|필수", part)
     if past and re.search(r"리딩|주도|이끈|이끌어\s*본|책임|총괄", part):
         return "ownership"
-    if past and re.search(r"설계|구축|운영|배포|개발|구현|수행|적용|실무|모델.{0,40}(?:수정|학습)", part):
+    if past and re.search(r"설계|구축|운영|배포|출시|만들|만든|개발|구현|수행|적용|실무|모델.{0,40}(?:수정|학습)", part):
         return "delivery"
     if past and re.search(r"활용|사용", part):
         return "usage"
@@ -231,6 +231,10 @@ def work_actions(part):
 
 
 def product_actions(part):
+    if (re.search(r"직접.{0,12}(?:만들|만든|개발|구현|제작)", part)
+            and re.search("출시", part) and not re.search(r"또는\s*출시|출시\s*예정", part)):
+        return [("개발", r"만들|만든|개발|구현|제작"),
+                ("출시", r"(?:출시|런칭|론칭|정식\s*배포)(?!\s*(?:예정|계획|준비|하지))")]
     if not re.search("제품|서비스", part) or re.search("또는|혹은|중 하나", part):
         return []
     actions = []
@@ -238,7 +242,7 @@ def product_actions(part):
         ("대상", "제품|서비스"),
         ("고객", "고객|고객사|사용자"),
         ("기술 결정", r"기술적?\s*(?:의사\s*)?결정|기술\s*선정"),
-        ("개발", "개발|구현"), ("배포", "배포|출시"), ("운영", "운영"),
+        ("개발", "개발|구현|만들|만든|제작"), ("배포", "배포|출시"), ("운영", "운영"),
         ("책임", r"책임(?!감)|총괄|리딩|주도"),
         ("고객 문제", r"(?:문제|요구사항|불편).{0,12}(?:발견|파악|정의|발굴)"),
         ("다수 고객", r"(?:여러|다수|복수)\s*고객"),
@@ -271,6 +275,11 @@ def check_context(task, entries):
             actions = list({**dict(actions), **dict(product)}.items())
     task["same_experience_required"] = bool(actions)
     part = task["part"]
+    if task["group"] == "required" and re.fullmatch(
+        r"[ㆍ•*\s-]*(?:프로그래밍\s*)?언어\s*개발\s*(?:에\s*)?능숙한\s*(?:자|분)[. ]*", part
+    ) and task["final"] == "충족":
+        task["flags"].append("대상 개발 언어와 숙련도 확인")
+        task["final"] = "확인 필요"
     if task["group"] == "duties" and not task.get("work_gap") and task["final"] != "미충족":
         target = re.search(r"전산\s*시스템|인프라", part)
         if target and "유지보수" in part and not any(target[0] in t for t in projects.values()):
@@ -297,12 +306,12 @@ def check_context(task, entries):
             task["flags"].append(reason)
     if task["final"] == "충족" and re.search(r"API|웹훅", part, re.I):
         # A generic tool name in another project does not demonstrate integration.
-        if re.search("연동|연결|호출|조회|활용", part):
+        if re.search("연동|연결|호출|조회|활용|붙여|붙인", part):
             linked = [
                 text
                 for text in projects.values()
                 if re.search(
-                    r"(?:\bAPI|웹훅).{0,45}(?:호출|연동|연결|조회|요청|활용|사용|구현)|"
+                    r"(?:\bAPI|웹훅).{0,45}(?:호출|연동|연결|조회|요청|활용|사용|구현|붙여|붙인)|"
                     r"(?:호출|연동|연결|구현).{0,25}(?:API|웹훅)",
                     text,
                     re.I,
@@ -585,10 +594,12 @@ def seniority(lines, entries):
         if int(match[1]) * 12 > total:
             amount = int(match[1]) * 12
             summary = re.fullmatch(r"[\s•ㆍ*-]*(?:경력\s*[:：]?)?\s*[\d년\s~∼–↑-]+(?:이상.*)?", line)
+            tail = line[match.end():]
+            # In "N년 이상의 A 또는 B 경험", both fields share the same minimum.
+            field_list = re.match(r"\s*의\s+[^()]*?또는[^()]*?(?:경험|경력)", tail)
             exception = n in separate_track or (junior_allowed and bool(summary)) or bool(
-                re.search(
-                    "준하는|대체|상응|또는.{0,18}(?:경험|역량|학위|가능|신입)", line[match.end() :]
-                )
+                re.search("준하는|대체|상응|또는.{0,18}(?:역량|학위|가능|신입)", tail)
+                or (not field_list and re.search("또는.{0,18}경험", tail))
             )
             # A detailed mandatory requirement overrides a general listing and
             # cannot be waived by an alternative for a different skill.
@@ -736,6 +747,8 @@ def related_junior_work(tasks, entries, selected):
         if row["group"] != "duties" or row.get("work_gap") or row["final"] == "미충족":
             continue
         for target, subject, action, reason in (
+            (r"관리\s*프로그램\s*(?:개선|유지보수)", r"수집\s*(?:시스템|파이프라인)",
+             r"개선|추가|연동|복구", "기존 시스템 개선 경험 · 해당 업무 도메인 확인"),
             (r"서비스\s*기술\s*지원|백엔드\s*개발.{0,8}유지보수",
              r"시스템|파이프라인", r"(?:오류|장애).{0,80}(?:대응|복구|수정|원인)",
              "시스템 오류 대응 경험 · 해당 서비스 개발·지원 범위 확인"),
@@ -783,11 +796,27 @@ def review_capabilities(tasks, lines, entries, selected):
                 row["final"] = "확인 필요"
             row["missing_knowledge"] = "서버·네트워크"
             row["flags"].append("향후 학습과 별개로 서버·네트워크 기초 확인")
-        if re.fullmatch(r"[^,·/]+에\s*관심이\s*있는\s*분", part.strip(" -•ㆍ*")) and not re.search(
-                r"경험|필수|경력|이상|기초|보유|지식|능력", part):
+        interest = re.fullmatch(r"[^,·/]+에\s*관심이\s*(?:있는|있으신|많은)\s*분", part.strip(" -•ㆍ*."))
+        if (interest and not re.search(
+                r"경험|필수|경력|이상|기초|보유|지식|능력|가능|능숙|자격증|이해|할 수|실적|이수", part)
+                and (not re.search("활용|사용", part) or re.search(r"성과에\s*관심", part))):
             row["personal_check"] = True
             row["final"] = "확인 필요"
             row["flags"].append("지원자 관심 여부 직접 확인")
+        if (re.fullmatch(r"(?:생성형\s*)?AI\s*(?:서비스|도구)를?\s*(?:적극적으로\s*)?"
+                         r"(?:활용|사용)하고\s*새로운\s*기술에\s*관심이\s*(?:많은|있는|있으신)\s*분",
+                         part.strip(" -•ㆍ*."))
+                and row["final"] != "미충족"):
+            refs = [i for i, e in enumerate(entries, 1)
+                    if e.get("spans") and any(s["section"] in ("projects", "experience") for s in e.get("sources", []))
+                    and re.search(r"Codex|Ollama|ChatGPT|Claude|Gemini", e["text"], re.I)
+                    and re.search("활용|사용|설계|실행|검수|적용", e["text"])
+                    and not re.search(r"사용하지|경험\s*없|도입\s*예정", e["text"])][:2]
+            if refs:
+                selected.update({i: entries[i-1] for i in refs})
+                row.update(ids=refs, final="부분 충족", personal_check=True)
+                row["experience_ids"] = sorted(grouped_evidence(row, entries))
+                row["flags"].append("AI 도구 활용 근거 확인 · 신기술 관심 여부 직접 확인")
         if ((soft_skill or learning) and re.search(r"할 수 있|하실 수 있|갈 수 있|가실 수 있|가능하", part)
                 and not re.search(r"해\s*본|경험|경력|실적|필수|이상|자격증|구축|개발", part)):
             row["capability"] = True
@@ -852,6 +881,12 @@ def review_entry_requirements(tasks, lines, entries, *, junior=None):
     if junior is None:
         junior = entry_allowed(lines)
     for row in tasks.values():
+        if junior and row["group"] == "preferred" and row["final"] == "충족":
+            row["verified_certificate"] = any(
+                any(s["section"] == "qualifications" for s in entries[i-1].get("sources", []))
+                and re.search(r"기사|자격", entries[i-1]["text"])
+                and re.split(r"\d{4}|최종합격", entries[i-1]["text"])[0].strip() in row["part"]
+                for i in row["ids"])
         if junior and row["group"] == "required" and "line" in row:
             n = row["line"]
             for start in (n-1, n):
@@ -887,6 +922,8 @@ def entry_review_supported(mandatory, tasks, education, queue):
     alternative = False
     for row in mandatory:
         part = row["part"].strip(" -•ㆍ*")
+        if open_qualification(part) or re.fullmatch(r"경력\s*\(연수\s*무관\)", part):
+            continue
         if row.get("junior_track"):
             continue
         if (verified_degree and re.search(r"학과\s*우대\s*\)?$", row.get("quote", ""))
@@ -935,6 +972,13 @@ def entry_review_supported(mandatory, tasks, education, queue):
         return True
     if verified_degree and any(t.get("troubleshooting_refs") for t in duties):
         return True
+    if verified_degree and any(t.get("related_work") for t in duties) and all(
+            re.search("졸업|학력|학사|대졸", t["part"]) for t in supported):
+        return True
+    # A verified preference can support a review after all mandatory checks passed.
+    if (verified_degree and any(re.search(r"신입\s*(?:[/·,]|및|또는)\s*경력", r["part"]) for r in mandatory)
+            and any(t["group"] == "preferred" and t.get("verified_certificate") for t in tasks.values())):
+        return True
     if (verified_degree and any(t.get("personal_check") and "관심" in t["part"] for t in mandatory)
             and any(t.get("related_operations") or t.get("related_work") for t in duties)):
         return True
@@ -959,6 +1003,10 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
                         related_duty=None, source_complete=None):
     if fails_minimum(tenure, education):
         return "비추천"
+    duties = [t for t in tasks.values() if t["group"] == "duties" and not t.get("section_label")]
+    if duties and all(t.get("work_gap") and t.get("work_scope") for t in duties) and any(
+            t.get("work_scope") == "영상 제작" for t in duties):
+        return "보류"
     mandatory = [row for row in tasks.values() if row["group"] == "required"]
     complete = not any("추출 누락" in r.get("reasons", []) for r in queue.get(REQUIRED, [])
                        if isinstance(r, dict))
@@ -984,6 +1032,15 @@ def application_opinion(model_opinion, tasks, tenure, queue, education=(), *, en
                     for t in tasks.values())
             and not any(t["final"] == "미충족" or t.get("missing_required_domain") or t.get("missing_required_skill")
                         or t.get("missing_knowledge") or t.get("work_gap") or t.get("training_check") for t in mandatory)):
+        return "검토 후 지원"
+    if (model_opinion in ("보류", "비추천") and not entry_allowed and not tenure and complete and source_complete is not False
+            and any(re.fullmatch(r"경력\s*\(연수\s*무관\)", r["part"].strip(" -•ㆍ*")) for r in mandatory)
+            and all(not r.get("work_gap") and not r.get("missing_required_skill")
+                    and not r.get("missing_required_domain") and not r.get("missing_knowledge")
+                    and not r.get("training_check") for r in mandatory)
+            and any(r.get("experience_ids") and r["final"] == "충족"
+                    and not re.search("경력|학력|연수", r["part"]) for r in mandatory)
+            and entry_review_supported(mandatory, tasks, education, queue)):
         return "검토 후 지원"
     if model_opinion == "비추천":
         # A career-only route is not itself a rejection of a candidate with work history.

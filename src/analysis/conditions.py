@@ -245,6 +245,26 @@ def duty_bullets(lines):
     return rows
 
 
+def wrapped_qualifications(lines):
+    """Return inclusive source spans only for paired, explicit section headings."""
+    keys = [re.sub("[^가-힣]", "", line) for line in lines]
+    for i, key in enumerate(keys):
+        if key != "이런분들을" or keys[i+1:i+2] != ["찾고있어요"]:
+            continue
+        start = i + 2
+        stop = next((j for j in range(start, len(keys))
+                     if keys[j].startswith(("합류여정", "마감일", "지원방법", "근무조건", "포지션의",
+                                            "이런분들을", "모든우대", "자신의전문", "채용절차"))), len(keys))
+        mid = next((j for j in range(start, stop)
+                    if keys[j:j+3] == ["이런경험이", "있으시면", "더욱좋아요"]), None)
+        if mid is None:
+            continue
+        for group, a, b in (("required", start, mid), ("preferred", mid+3, stop)):
+            bullets = [j for j in range(a, b) if lines[j].lstrip().startswith(("ㆍ", "•"))]
+            for j, end in zip(bullets, bullets[1:] + [b]):
+                yield group, j+1, end
+
+
 def restore_explicit_sections(posting, lines):
     """Keep explicit labels and duty sections even when the model extracted only qualifications."""
     duties = {r["line"] for r in duty_bullets(lines)}
@@ -282,6 +302,11 @@ def restore_explicit_sections(posting, lines):
                     and not any(h in ("지원자격", "필수요건", "우대사항", "자격요건")
                                 for h in columns[columns.index("인원")+1:])):
                 duties.add(n)
+    for group, first, last in wrapped_qualifications(lines):
+        labels[first] = group
+        duties.difference_update(range(first+1, last+1))
+        for name in (*GROUPS, "duties"):
+            posting[name] = [r for r in posting[name] if not first < r["line"] <= last]
     restored = []
     for n in sorted(duties | labels.keys()):
         target = labels.get(n, "duties")
@@ -379,6 +404,9 @@ def work_context(posting, lines):
         if end > n:
             for i in range(n, end+1):
                 context[i] = [n, end]
+    for _, first, last in wrapped_qualifications(lines):
+        if last > first:
+            context[first] = [first, last]
     return context
 
 

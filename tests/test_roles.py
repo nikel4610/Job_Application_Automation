@@ -9,6 +9,26 @@ from src.analysis.roles import split_roles, recommendation_block
 
 
 class PositionTests(unittest.TestCase):
+    def test_numbered_positions_keep_shared_requirements(self):
+        lines = ["회사", "개발 채용", "주요업무", "분야별 1명 모집", "1. 서비스 개발 담당자",
+                 "- 사내 프로그램 개선", "2. 데이터 개발 담당자", "- 데이터 수집", "자격요건", "학사 이상"]
+        self.assertTrue(engine.needs_split(lines))
+        a, b = split_roles(lines)
+        self.assertEqual(a["role"], "서비스 개발 담당자")
+        self.assertNotIn("데이터 수집", a["text"])
+        self.assertIn("학사 이상", b["text"])
+        self.assertFalse(engine.needs_split(["회사", "개발자", "주요업무", "1. 개발", "- 개발",
+                                             "2. 테스트", "- 테스트", "자격요건", "학사 이상"]))
+
+    def test_bracketed_roles_keep_distinct_experience(self):
+        lines = ["회사", "채용", "【서버 운영】 ※정보팀", "1.주요업무", "- 운영", "2.학력 및 경력: 2년",
+                 "=====", "【서비스 구축】", "1.주요업무", "- 구축", "2.학력 및 경력: 5년", "[공통 사항]", "정규직"]
+        a, b = split_roles(lines)
+        self.assertEqual(b["role"], "서비스 구축")
+        self.assertNotIn("5년", a["text"])
+        self.assertNotIn("2년", b["text"])
+        self.assertIn("정규직", a["text"])
+
     def test_nested_recovery_requires_complete_open_sections(self):
         lines = ["회사", "채용", "경력", "경력무관(신입포함)", "학력", "학력무관",
                  "근무형태", "정규직", "근무지역", "서울", "주요업무", "• 서버 엔지니어",
@@ -111,6 +131,17 @@ class PositionTests(unittest.TestCase):
                          {5: "duties", 6: "additional", 7: "required", 8: "preferred"})
         self.assertEqual(engine.stack_columns(lines[:-1], [source]), {})
         self.assertEqual(engine.stack_columns(lines + lines, [source]), {})
+
+    def test_department_is_not_a_requirement(self):
+        source = self.root / "table.html"
+        source.write_text(
+            '<div class="user_content"><table><tr><th>근무부서</th><th>담당업무</th>'
+            '<th>자격요건</th><th>우대사항</th></tr><tr><td>웹<br>개발팀</td>'
+            '<td>서버 개발</td><td>DB 활용</td><td>경력 1년</td></tr><tr></tr></table></div>', encoding="utf8")
+        lines = ["근무부서", "담당업무", "자격요건", "우대사항", "웹", "개발팀", "서버 개발", "DB 활용", "경력 1년"]
+        self.assertEqual(engine.stack_columns(lines, [source]),
+                         {5: "department", 6: "department", 7: "duties", 8: "required", 9: "preferred"})
+        self.assertEqual(engine.stack_columns(lines[:-1], [source]), {})
 
     def test_saved_table_must_match_revision(self):
         source = self.root / "table.html"

@@ -37,6 +37,12 @@ class EntryReviewTests(unittest.TestCase):
         self.assertEqual(self.decide(education=proof), "보류")
 
     def test_resume_signals_require_a_work_action(self):
+        versions = {r: {"summary": ["소개"]} for r in app.ROLES}
+        for line, expected in [("대규모 데이터 처리 파이프라인", "data_engineer"),
+                               ("Kafka 기반 실시간 영상 스트림 처리", "data_engineer"),
+                               ("테스트 자동화 체계 구축", "automation")]:
+            tasks = {1: dict(line=1, group="duties", quote=line)}
+            self.assertEqual(app.select_resume("개발", tasks, versions, "확인 필요"), (expected, [1]))
         for line, expected in [("SQL Tuning 수행", "data_engineer"), ("로그 기반 이슈 추적", "automation"),
                                ("만족도 집계 및 보고서 작성", "data_engineer"),
                                ("AI 도구를 활용해 반복 업무 효율화", "automation"),

@@ -113,7 +113,7 @@ def employment_type(text):
 def employment_conflict(role, summary, detail):
     if conversion_notice(detail):
         return True
-    labels = re.findall(r"(?:고용|근무)\s*형태\s*[:：]?\s*([^\n]+)", detail)
+    labels = re.findall(r"(?:고용|근무)\s*형태(?!\s*와\s*시간)\s*[:：]?\s*([^\n]+)", detail)
     for text in [role, summary, *labels]:
         kind = employment_type(text)
         if kind in ("temporary", "conditional", "intern_conversion"):
@@ -173,7 +173,7 @@ def saramin_html(path, *, mixed=False):
     if path.stem.isdigit() and number != path.stem:
         raise ValueError("id_mismatch")
     how = " ".join(apply.stripped_strings)
-    if re.search(r"마감된 공고|접수 마감된|접수 종료", how):
+    if re.search(r"마감된 공고|접수 마감된|접수 종료|^접수기간 및 방법\s+마감되었습니다", how):
         raise ClosedPosting(number)
     if not summary or not soup.title:
         raise ValueError("incomplete_page")

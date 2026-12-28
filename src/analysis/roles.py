@@ -18,10 +18,12 @@ def duty_roles(lines, headings):
         return []
     rows = []
     for i in range(start+1, end):
-        match = re.fullmatch(r"[•ㆍ·]\s*([^-•ㆍ·:]{1,45}(?:엔지니어|개발자|분석가|디자이너))", lines[i])
+        if not rows and re.fullmatch(r"(?:모집분야\s*)?분야별\s*\d+명\s*모집", lines[i]):
+            continue
+        match = re.fullmatch(r"(?:[•ㆍ·]|\d+[.)])\s*([^-•ㆍ·:]{1,45}(?:엔지니어|개발자|분석가|디자이너|담당자))", lines[i])
         if match:
             rows.append((i, match[1]))
-        elif not rows or not re.match(r"^-\s*\S", lines[i]):
+        elif not rows or not re.match(r"^[-•ㆍ]\s*\S", lines[i]):
             return []
     if len(rows) < 2 or len({name for _, name in rows}) != len(rows):
         return []
@@ -37,14 +39,42 @@ def duty_roles(lines, headings):
     return parts
 
 
+def bracket_roles(lines, headings):
+    """A position heading must introduce its own duties and qualification block."""
+    rows = []
+    for i, line in enumerate(lines[:-1]):
+        match = re.fullmatch(r"【\s*([^【】]+?)\s*】(?:\s*※.*)?", line)
+        if match and headings[i+1] in ("주요업무", "담당업무"):
+            rows.append((i, match[1]))
+    if len(rows) < 2 or len({name for _, name in rows}) != len(rows):
+        return []
+    end = next((i for i in range(rows[-1][0]+2, len(lines))
+                if headings[i] in ("공통사항", "공통자격요건", "근무조건", "전형절차")), len(lines))
+    prefix = 2
+    while prefix+1 < rows[0][0] and lines[prefix] in ("경력", "학력", "근무형태", "근무지역"):
+        prefix += 2
+    parts = []
+    for idx, (i, name) in enumerate(rows):
+        stop = rows[idx+1][0] if idx+1 < len(rows) else end
+        detail = lines[i+1:stop]
+        if not any(re.search(r"자격\s*요건|지원\s*자격|학력\s*및\s*경력", t) for t in detail):
+            return []
+        text = [lines[0], name, *lines[2:prefix], *detail, *lines[end:]]
+        parts.append(dict(role=name, start=i+1, end=stop, text="\n".join(text),
+                          linked_duties_only=False, detail_start=prefix+1, detail_end=prefix+len(detail)))
+    return parts
+
+
 def needs_split(lines):
     headings = [heading(line) for line in lines]
     sections = "".join("D" if h in ("담당업무", "주요업무") else "Q"
                        if h in ("자격요건", "지원자격") else "" for h in headings)
     title = lines[1] if len(lines) > 1 else ""
-    return bool(re.search(r"각\s*부문|부문별|직무별|(?<![가-힣])전\s*부문", title)
+    site_table = ["사업장", "모집부문", "경력구분", "담당업무", "자격및우대사항", "근무지"]
+    return bool(any(headings[i:i+6] == site_table for i in range(len(headings)-5))
+                or re.search(r"각\s*부문|부문별|직무별|(?<![가-힣])전\s*부문", title)
                 or sections.count("DQ") > 1 or headings.count("상세확인및지원하기") > 1
-                or duty_roles(lines, headings))
+                or duty_roles(lines, headings) or bracket_roles(lines, headings))
 
 
 def stack_columns(lines, paths):
@@ -55,7 +85,8 @@ def stack_columns(lines, paths):
               "기술스택": "additional", "우대사항": "preferred", "자격요건": "required",
               "지원자격": "required", "필수요건": "required"}
     compact = [re.sub(r"\s+", "", line) for line in lines]
-    if not {"테크스택", "기술스택"}.intersection(compact):
+    department = ["근무부서", "담당업무", "자격요건", "우대사항"]
+    if not {"테크스택", "기술스택", "근무부서"}.intersection(compact):
         return {}
     text = "".join(compact)
     offsets = {0: 0}
@@ -68,10 +99,12 @@ def stack_columns(lines, paths):
         for table in soup.select(".user_content table"):
             rows = [[re.sub(r"\s+", "", cell.get_text()) for cell in tr.find_all(["td", "th"], recursive=False)]
                     for tr in table.find_all("tr") if tr.find_parent("table") is table]
+            rows = [row for row in rows if any(row)]
             if len(rows) != 2:
                 continue
             headers, cells = rows
-            if (len(headers) != len(cells) or not {"테크스택", "기술스택"}.intersection(headers)
+            if (len(headers) != len(cells)
+                    or (headers != department and not {"테크스택", "기술스택"}.intersection(headers))
                     or not {"담당업무", "주요업무"}.intersection(headers)):
                 continue
             block = "".join(headers + cells)
@@ -83,7 +116,9 @@ def stack_columns(lines, paths):
                 end = pos + len(cell)
                 if pos not in offsets or end not in offsets:
                     break
-                if header in groups:
+                if headers == department and header == "근무부서":
+                    mapping.update(dict.fromkeys(range(offsets[pos]+1, offsets[end]+1), "department"))
+                elif header in groups:
                     for n in range(offsets[pos]+1, offsets[end]+1):
                         mapping[n] = ("required" if groups[header] == "additional"
                                       and re.search(r"필수(?!\s*(?:아님|제외))", lines[n-1])
@@ -168,7 +203,7 @@ def role_rows(lines, headings, end):
 
 def split_roles(lines, paths=()):
     headings = [heading(line) for line in lines]
-    nested = duty_roles(lines, headings)
+    nested = duty_roles(lines, headings) or bracket_roles(lines, headings)
     if nested:
         return nested
     end = next((i for i in range(2, len(lines)) if headings[i] in (
@@ -239,6 +274,14 @@ def restore_role_sections(posting, lines, part):
     for n in range(part["detail_start"], part["detail_end"]+1):
         line = lines[n-1]
         label = heading(line)
+        field = re.match(r"^\d+[.)]\s*(학력\s*및\s*경력|우대사항|자격요건)\s*[:：]\s*\S", line)
+        if field:
+            section = "preferred" if field[1] == "우대사항" else "required"
+            for group in set(groups.values()):
+                posting[group] = [r for r in posting[group] if r["line"] != n]
+            posting[section].append({"line": n, "parts": [line]})
+            restored.append(n)
+            continue
         if label in groups:
             section = groups[label]
             continue
